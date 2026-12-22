@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Download,
+  Lock,
   Pencil,
   Plus,
   Search,
@@ -12,6 +13,7 @@ import type {
   CurrencyCode,
   Customer,
   Product,
+  StockForecastItem,
   StockMovement,
 } from '../shared/types';
 import {
@@ -69,6 +71,11 @@ interface InventoryViewProps {
     document?: string;
   }) => Promise<Customer>;
   onDeleteCustomer: (id: number) => Promise<void>;
+  isProPlan: boolean;
+  forecastItems: StockForecastItem[];
+  loadingForecast: boolean;
+  onUpgradeClick: () => void;
+  onOpenForecast?: () => void;
 }
 
 export function InventoryView({
@@ -83,8 +90,13 @@ export function InventoryView({
   onAdjustStock,
   onCreateCustomer,
   onDeleteCustomer,
+  isProPlan,
+  forecastItems,
+  loadingForecast,
+  onUpgradeClick,
+  onOpenForecast,
 }: InventoryViewProps) {
-  const [subTab, setSubTab] = useState<'produtos' | 'movimentacoes' | 'clientes'>('produtos');
+  const [subTab, setSubTab] = useState<'produtos' | 'movimentacoes' | 'previsao' | 'clientes'>('produtos');
   const [search, setSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<'todos' | 'baixo' | 'esgotado'>('todos');
   const [categoryFilter, setCategoryFilter] = useState('Todas');
@@ -318,19 +330,28 @@ export function InventoryView({
           {([
             ['produtos', 'Produtos'],
             ['movimentacoes', 'Movimentações'],
+            ['previsao', 'Previsão de Ruptura'],
             ['clientes', 'Clientes'],
           ] as const).map(([key, label]) => (
             <button
               key={key}
               type="button"
-              onClick={() => setSubTab(key)}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              onClick={() => {
+                setSubTab(key);
+                if (key === 'previsao' && isProPlan && onOpenForecast) {
+                  onOpenForecast();
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 subTab === key
                   ? 'bg-white text-[#0F172A] shadow-xs'
                   : 'text-slate-600 hover:text-[#0F172A]'
               }`}
             >
-              {label}
+              <span>{label}</span>
+              {key === 'previsao' && !isProPlan && (
+                <Lock className="w-3 h-3 text-slate-400" />
+              )}
             </button>
           ))}
         </div>
@@ -356,6 +377,33 @@ export function InventoryView({
                 <span>Novo Produto</span>
               </button>
             </>
+          )}
+          {subTab === 'previsao' && isProPlan && (
+            <button
+              type="button"
+              onClick={() => {
+                const restock = forecastItems.filter((f) => f.suggestedRestockQty > 0);
+                exportToCsv(
+                  `lista-reposicao-${new Date().toISOString().slice(0, 10)}.csv`,
+                  ['SKU', 'Produto', 'Estoque Atual', 'Vendas (30d)', 'Média/dia', 'Dias de Cobertura', 'Sugestão Reposição', 'Custo Estimado'],
+                  restock.map((f) => [
+                    f.sku,
+                    f.name,
+                    f.stockQuantity,
+                    f.soldLast30Days,
+                    f.avgDailySales.toFixed(2).replace('.', ','),
+                    f.daysOfCover ?? '—',
+                    f.suggestedRestockQty,
+                    f.estimatedRestockCost.toFixed(2).replace('.', ','),
+                  ]),
+                );
+              }}
+              disabled={forecastItems.filter((f) => f.suggestedRestockQty > 0).length === 0}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#0F172A] bg-white border border-[#D0D5DD] hover:bg-slate-50 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Exportar reposição CSV</span>
+            </button>
           )}
           {subTab === 'clientes' && (
             <button
@@ -638,6 +686,150 @@ export function InventoryView({
           )}
         </div>
       )}
+
+      {subTab === 'previsao' &&
+        (!isProPlan ? (
+          <div className="bg-white border border-[#E4E7EC] rounded-xl p-10 max-w-xl">
+            <div className="flex items-center gap-2 text-amber-700 text-xs font-semibold">
+              <Lock className="w-4 h-4" />
+              <span>Recurso do plano Profissional</span>
+            </div>
+            <h3 className="mt-2 font-display text-xl font-semibold text-[#0F172A]">
+              Previsão de Ruptura de Estoque
+            </h3>
+            <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+              Calcule automaticamente quantos dias de estoque restam para cada produto com base na
+              média real de vendas dos últimos 30 dias e exporte a lista sugerida de reposição.
+            </p>
+            <button
+              type="button"
+              onClick={onUpgradeClick}
+              className="mt-5 px-4 py-2 text-xs font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] rounded-lg cursor-pointer"
+            >
+              Atualizar para Profissional
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white border border-[#E4E7EC] rounded-lg px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">Esgotados</div>
+                <div className="mt-1 font-mono text-xl font-semibold text-red-700 tabular-nums">
+                  {forecastItems.filter((f) => f.riskLevel === 'esgotado').length}
+                </div>
+              </div>
+              <div className="bg-white border border-[#E4E7EC] rounded-lg px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">Risco crítico (≤ 7 dias)</div>
+                <div className="mt-1 font-mono text-xl font-semibold text-amber-700 tabular-nums">
+                  {forecastItems.filter((f) => f.riskLevel === 'critico').length}
+                </div>
+              </div>
+              <div className="bg-white border border-[#E4E7EC] rounded-lg px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">Itens p/ repor</div>
+                <div className="mt-1 font-mono text-xl font-semibold text-[#0F172A] tabular-nums">
+                  {forecastItems.filter((f) => f.suggestedRestockQty > 0).length}
+                </div>
+              </div>
+              <div className="bg-white border border-[#E4E7EC] rounded-lg px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">Investimento sugerido</div>
+                <div className="mt-1 font-mono text-xl font-semibold text-[#0F172A] tabular-nums">
+                  {formatMoney(
+                    forecastItems.reduce((s, f) => s + f.estimatedRestockCost, 0),
+                    currency,
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E4E7EC] rounded-lg overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#E4E7EC]">
+                <h3 className="font-display text-base font-semibold text-[#0F172A]">
+                  Cobertura de estoque (base: vendas dos últimos 30 dias)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Sugestão de compra calculada para manter 30 dias de cobertura ou atingir o estoque mínimo.
+                </p>
+              </div>
+              {loadingForecast && forecastItems.length === 0 ? (
+                <div className="p-8 space-y-3">
+                  {[1, 2, 3, 4].map((i) => (
+                    <div key={i} className="h-10 bg-slate-100 rounded animate-pulse" />
+                  ))}
+                </div>
+              ) : forecastItems.length === 0 ? (
+                <div className="p-10 text-center text-sm text-slate-500">
+                  Cadastre produtos e registe vendas para gerar a previsão de ruptura.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="bg-[#F8F9FB] text-left text-xs font-medium text-slate-500 border-b border-[#E4E7EC]">
+                        <th className="py-2.5 px-5">Produto</th>
+                        <th className="py-2.5 px-4 text-right">Atual</th>
+                        <th className="py-2.5 px-4 text-right">Vendas (30d)</th>
+                        <th className="py-2.5 px-4 text-right">Cobertura</th>
+                        <th className="py-2.5 px-4">Risco</th>
+                        <th className="py-2.5 px-4 text-right">Sugestão Compra</th>
+                        <th className="py-2.5 px-5 text-right">Custo Est.</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F1F5F9]">
+                      {forecastItems.map((f) => {
+                        const riskLabel =
+                          f.riskLevel === 'esgotado'
+                            ? 'Esgotado'
+                            : f.riskLevel === 'critico'
+                            ? 'Crítico'
+                            : f.riskLevel === 'atencao'
+                            ? 'Atenção'
+                            : f.riskLevel === 'saudavel'
+                            ? 'Saudável'
+                            : 'Sem giro';
+                        const riskClass =
+                          f.riskLevel === 'esgotado'
+                            ? 'text-red-700'
+                            : f.riskLevel === 'critico' || f.riskLevel === 'atencao'
+                            ? 'text-amber-700'
+                            : f.riskLevel === 'saudavel'
+                            ? 'text-emerald-700'
+                            : 'text-slate-500';
+                        return (
+                          <tr key={f.productId} className="hover:bg-[#F8F9FB]">
+                            <td className="py-2.5 px-5">
+                              <div className="font-medium text-[#0F172A]">{f.name}</div>
+                              <div className="text-xs font-mono text-slate-500">{f.sku}</div>
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono text-xs tabular-nums text-[#0F172A]">
+                              {f.stockQuantity} {f.unit}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono text-xs tabular-nums text-slate-600">
+                              {f.soldLast30Days} ({f.avgDailySales.toFixed(1)}/d)
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-[#0F172A]">
+                              {f.daysOfCover === null ? '—' : `${f.daysOfCover} dia(s)`}
+                            </td>
+                            <td className={`py-2.5 px-4 text-xs font-medium whitespace-nowrap ${riskClass}`}>
+                              {riskLabel}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono text-xs font-medium tabular-nums text-[#0F172A]">
+                              {f.suggestedRestockQty > 0 ? `+${f.suggestedRestockQty} ${f.unit}` : '—'}
+                            </td>
+                            <td className="py-2.5 px-5 text-right font-mono text-xs tabular-nums text-slate-700">
+                              {f.estimatedRestockCost > 0
+                                ? formatMoney(f.estimatedRestockCost, currency)
+                                : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
 
       {subTab === 'clientes' && (
         <div className="bg-white border border-[#E4E7EC] rounded-lg overflow-hidden">

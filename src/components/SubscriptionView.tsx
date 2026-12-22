@@ -3,10 +3,14 @@ import {
   Check,
   Clock,
   Download,
+  FileText,
   LogOut,
+  Paperclip,
   ShieldCheck,
+  X,
   XCircle,
 } from 'lucide-react';
+import { ReceiptPreviewModal } from './ReceiptPreviewModal';
 import type {
   PlanCode,
   SubscriptionPayment,
@@ -31,6 +35,9 @@ interface SubscriptionViewProps {
     referenceCode: string;
     payerName: string;
     notes?: string;
+    receiptName?: string;
+    receiptMime?: string;
+    receiptData?: string;
   }) => Promise<void>;
   onDownloadBackup?: () => Promise<void>;
   onOpenAdmin?: () => void;
@@ -52,6 +59,12 @@ export function SubscriptionView({
   const [referenceCode, setReferenceCode] = useState('');
   const [payerName, setPayerName] = useState(profile.displayName || profile.company?.name || '');
   const [notes, setNotes] = useState('');
+  const [receiptFile, setReceiptFile] = useState<{
+    name: string;
+    mime: string;
+    dataUrl: string;
+  } | null>(null);
+  const [previewPayment, setPreviewPayment] = useState<SubscriptionPayment | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,6 +75,34 @@ export function SubscriptionView({
   const hasPendingPayment = Boolean(profile.pendingPayment);
   const activePlan = sub ? SUBSCRIPTION_PLANS[sub.planCode] : null;
   const targetPlan = SUBSCRIPTION_PLANS[selectedPlan];
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setError(null);
+    const file = e.target.files?.[0];
+    if (!file) {
+      setReceiptFile(null);
+      return;
+    }
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+    if (!allowed.includes(file.type)) {
+      setError('Formato não suportado. Envie imagem (PNG, JPG, WebP) ou PDF.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('O comprovativo deve ter no máximo 2 MB.');
+      e.target.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setReceiptFile({ name: file.name, mime: file.type, dataUrl: reader.result });
+      }
+    };
+    reader.onerror = () => setError('Não foi possível ler o ficheiro selecionado.');
+    reader.readAsDataURL(file);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,9 +120,13 @@ export function SubscriptionView({
         referenceCode: referenceCode.trim(),
         payerName: payerName.trim(),
         notes: notes.trim() || undefined,
+        receiptName: receiptFile?.name,
+        receiptMime: receiptFile?.mime,
+        receiptData: receiptFile?.dataUrl,
       });
       setReferenceCode('');
       setNotes('');
+      setReceiptFile(null);
       setSuccessMsg(
         'Comprovativo enviado com sucesso. A assinatura será ativada assim que a administração confirmar o pagamento.',
       );
@@ -331,6 +376,39 @@ export function SubscriptionView({
                   />
                 </div>
 
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Anexar comprovativo (PNG, JPG, WebP ou PDF até 2 MB)
+                  </label>
+                  {receiptFile ? (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#F8F9FB] border border-[#D0D5DD] rounded-lg text-xs">
+                      <span className="flex items-center gap-2 min-w-0 text-[#0F172A]">
+                        <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span className="truncate">{receiptFile.name}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReceiptFile(null)}
+                        aria-label="Remover ficheiro"
+                        className="text-slate-500 hover:text-red-700 cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-medium text-slate-700 bg-[#F8F9FB] hover:bg-slate-100 border border-dashed border-[#D0D5DD] rounded-lg cursor-pointer transition-colors">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>Selecionar ficheiro do comprovativo (opcional)</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,application/pdf"
+                        onChange={handleFileChange}
+                        className="hidden"
+                      />
+                    </label>
+                  )}
+                </div>
+
                 {error && (
                   <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
                     {error}
@@ -399,7 +477,17 @@ export function SubscriptionView({
                       {p.paymentMethod === 'multicaixa' ? 'Multicaixa' : 'Transferência'}
                     </td>
                     <td className="py-2.5 px-4 font-mono text-xs text-slate-700">
-                      {p.referenceCode}
+                      <div>{p.referenceCode}</div>
+                      {p.hasReceipt && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewPayment(p)}
+                          className="mt-1 inline-flex items-center gap-1 font-sans text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>Ver comprovativo</span>
+                        </button>
+                      )}
                       {p.rejectionReason && (
                         <div className="font-sans text-[11px] text-red-700 mt-0.5">
                           Motivo: {p.rejectionReason}
@@ -431,6 +519,15 @@ export function SubscriptionView({
           </div>
         )}
       </div>
+
+      {previewPayment && (
+        <ReceiptPreviewModal
+          paymentId={previewPayment.id}
+          receiptName={previewPayment.receiptName}
+          receiptMime={previewPayment.receiptMime}
+          onClose={() => setPreviewPayment(null)}
+        />
+      )}
     </div>
   );
 

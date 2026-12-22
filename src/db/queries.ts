@@ -1,9 +1,11 @@
-import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  cashClosures,
   companies,
   companyInvites,
   customers,
+  exchangeRates,
   financialEntries,
   products,
   saleItems,
@@ -15,12 +17,14 @@ import {
 } from './schema.ts';
 import type {
   AdminOverview,
+  CashClosure,
   CompanyInfo,
   CompanyInvite,
   CompanyMember,
   CompanyRole,
   CurrencyCode,
   DashboardSummary,
+  ExchangeRate,
   FinancialEntry,
   FinancialStatus,
   FinancialType,
@@ -32,7 +36,9 @@ import type {
   Sale,
   SaleItem,
   SaleStatus,
+  StockForecastItem,
   StockMovement,
+  StockRiskLevel,
   SubscriptionInfo,
   SubscriptionPayment,
   SubscriptionPaymentMethod,
@@ -111,10 +117,53 @@ function mapSubscription(row: typeof subscriptions.$inferSelect): SubscriptionIn
   };
 }
 
+const paymentListSelect = {
+  id: subscriptionPayments.id,
+  companyId: subscriptionPayments.companyId,
+  subscriptionId: subscriptionPayments.subscriptionId,
+  planCode: subscriptionPayments.planCode,
+  amount: subscriptionPayments.amount,
+  currency: subscriptionPayments.currency,
+  paymentMethod: subscriptionPayments.paymentMethod,
+  referenceCode: subscriptionPayments.referenceCode,
+  payerName: subscriptionPayments.payerName,
+  notes: subscriptionPayments.notes,
+  status: subscriptionPayments.status,
+  reviewedAt: subscriptionPayments.reviewedAt,
+  rejectionReason: subscriptionPayments.rejectionReason,
+  receiptName: subscriptionPayments.receiptName,
+  receiptMime: subscriptionPayments.receiptMime,
+  hasReceipt: sql<boolean>`${subscriptionPayments.receiptData} IS NOT NULL`,
+  createdAt: subscriptionPayments.createdAt,
+};
+
 function mapSubscriptionPayment(
-  row: typeof subscriptionPayments.$inferSelect,
+  row: {
+    id: number;
+    companyId: number;
+    subscriptionId: number;
+    planCode: string;
+    amount: string | number;
+    currency: string;
+    paymentMethod: string;
+    referenceCode: string;
+    payerName: string;
+    notes: string | null;
+    status: string;
+    reviewedAt: Date | null;
+    rejectionReason: string | null;
+    receiptName?: string | null;
+    receiptMime?: string | null;
+    hasReceipt?: boolean;
+    receiptData?: string | null;
+    createdAt: Date;
+  },
   companyName?: string,
 ): SubscriptionPayment {
+  const hasReceipt =
+    typeof row.hasReceipt === 'boolean'
+      ? row.hasReceipt
+      : Boolean(row.receiptData);
   return {
     id: row.id,
     companyId: row.companyId,
@@ -130,6 +179,9 @@ function mapSubscriptionPayment(
     status: row.status as SubscriptionPaymentStatus,
     reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
     rejectionReason: row.rejectionReason,
+    hasReceipt,
+    receiptName: row.receiptName ?? null,
+    receiptMime: row.receiptMime ?? null,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -261,7 +313,7 @@ export async function getOrCreateUser(
       }
 
       const [payRow] = await db
-        .select()
+        .select(paymentListSelect)
         .from(subscriptionPayments)
         .where(
           and(
@@ -444,13 +496,42 @@ export async function updateCompanySettings(
 export async function listCompanyPayments(companyId: number): Promise<SubscriptionPayment[]> {
   try {
     const rows = await db
-      .select()
+      .select(paymentListSelect)
       .from(subscriptionPayments)
       .where(eq(subscriptionPayments.companyId, companyId))
       .orderBy(desc(subscriptionPayments.createdAt), desc(subscriptionPayments.id));
     return rows.map((r) => mapSubscriptionPayment(r));
   } catch (error) {
     wrapDbError('listCompanyPayments', error);
+  }
+}
+
+export async function getSubscriptionPaymentReceipt(paymentId: number): Promise<{
+  companyId: number;
+  receiptName: string;
+  receiptMime: string;
+  receiptData: string;
+} | null> {
+  try {
+    const [row] = await db
+      .select({
+        companyId: subscriptionPayments.companyId,
+        receiptName: subscriptionPayments.receiptName,
+        receiptMime: subscriptionPayments.receiptMime,
+        receiptData: subscriptionPayments.receiptData,
+      })
+      .from(subscriptionPayments)
+      .where(eq(subscriptionPayments.id, paymentId))
+      .limit(1);
+    if (!row || !row.receiptData || !row.receiptMime) return null;
+    return {
+      companyId: row.companyId,
+      receiptName: row.receiptName || 'comprovativo',
+      receiptMime: row.receiptMime,
+      receiptData: row.receiptData,
+    };
+  } catch (error) {
+    wrapDbError('getSubscriptionPaymentReceipt', error);
   }
 }
 
@@ -463,6 +544,9 @@ export async function submitSubscriptionPayment(
     referenceCode: string;
     payerName: string;
     notes?: string;
+    receiptName?: string;
+    receiptMime?: string;
+    receiptData?: string;
   },
 ): Promise<{ payment: SubscriptionPayment; subscription: SubscriptionInfo } | { error: string }> {
   try {
@@ -525,6 +609,9 @@ export async function submitSubscriptionPayment(
           referenceCode: input.referenceCode.trim(),
           payerName: input.payerName.trim(),
           notes: input.notes?.trim() || null,
+          receiptName: input.receiptName?.trim() || null,
+          receiptMime: input.receiptMime?.trim() || null,
+          receiptData: input.receiptData || null,
           status: 'pendente', // ALWAYS pending until admin confirms!
         })
         .returning();
@@ -781,7 +868,10 @@ export async function getAdminOverview(): Promise<AdminOverview> {
       db.select().from(companies).orderBy(desc(companies.createdAt)),
       db.select({ id: users.id, companyId: users.companyId }).from(users),
       db.select().from(subscriptions).orderBy(desc(subscriptions.createdAt), desc(subscriptions.id)),
-      db.select().from(subscriptionPayments).orderBy(desc(subscriptionPayments.createdAt), desc(subscriptionPayments.id)),
+      db
+        .select(paymentListSelect)
+        .from(subscriptionPayments)
+        .orderBy(desc(subscriptionPayments.createdAt), desc(subscriptionPayments.id)),
     ]);
 
     const companyMap = new Map(allCompanies.map((c) => [c.id, c]));
@@ -953,6 +1043,8 @@ export async function generateCompanyBackup(companyId: number) {
       custRows,
       saleRows,
       finRows,
+      closureRows,
+      rateRows,
     ] = await Promise.all([
       db.select().from(companies).where(eq(companies.id, companyId)),
       db
@@ -966,18 +1058,23 @@ export async function generateCompanyBackup(companyId: number) {
         .from(users)
         .where(eq(users.companyId, companyId)),
       db.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
-      db.select().from(subscriptionPayments).where(eq(subscriptionPayments.companyId, companyId)),
+      db
+        .select(paymentListSelect)
+        .from(subscriptionPayments)
+        .where(eq(subscriptionPayments.companyId, companyId)),
       db.select().from(products).where(eq(products.companyId, companyId)),
       db.select().from(stockMovements).where(eq(stockMovements.companyId, companyId)),
       db.select().from(customers).where(eq(customers.companyId, companyId)),
       db.select().from(sales).where(eq(sales.companyId, companyId)),
       db.select().from(financialEntries).where(eq(financialEntries.companyId, companyId)),
+      db.select().from(cashClosures).where(eq(cashClosures.companyId, companyId)),
+      db.select().from(exchangeRates).where(eq(exchangeRates.companyId, companyId)),
     ]);
 
     const salesWithItems = await attachSaleItems(saleRows);
 
     return {
-      schemaVersion: '1.0',
+      schemaVersion: '1.1',
       exportedAt: new Date().toISOString(),
       company: compRows[0] ? mapCompany(compRows[0]) : null,
       members: memberRows,
@@ -988,6 +1085,8 @@ export async function generateCompanyBackup(companyId: number) {
       customers: custRows,
       sales: salesWithItems,
       financialEntries: finRows.map(mapFinancialEntry),
+      cashClosures: closureRows,
+      exchangeRates: rateRows,
     };
   } catch (error) {
     wrapDbError('generateCompanyBackup', error);
@@ -1397,6 +1496,7 @@ export async function createSale(
     paymentMethod: PaymentMethod;
     discount: number;
     notes?: string;
+    clientSaleId?: string;
     items: Array<{ productId: number; quantity: number; unitPrice?: number }>;
   },
 ): Promise<Sale | { error: string }> {
@@ -1404,6 +1504,20 @@ export async function createSale(
     return await db.transaction(async (tx) => {
       if (input.items.length === 0) {
         return { error: 'Adicione pelo menos um produto à venda.' };
+      }
+
+      // Idempotency check for offline POS replay
+      const trimmedClientId = input.clientSaleId?.trim() || null;
+      if (trimmedClientId) {
+        const [existingSale] = await tx
+          .select()
+          .from(sales)
+          .where(and(eq(sales.companyId, companyId), eq(sales.clientSaleId, trimmedClientId)))
+          .limit(1);
+        if (existingSale) {
+          const [withItems] = await attachSaleItems([existingSale]);
+          if (withItems) return withItems;
+        }
       }
 
       const merged = new Map<number, { quantity: number; unitPrice?: number }>();
@@ -1505,6 +1619,7 @@ export async function createSale(
           total: toFixed2(total),
           totalCost: toFixed2(totalCost),
           notes: input.notes?.trim() || null,
+          clientSaleId: input.clientSaleId?.trim() || null,
           saleDate: now,
         })
         .returning();
@@ -2122,5 +2237,353 @@ export async function getReportData(companyId: number, periodDays: number): Prom
     };
   } catch (error) {
     wrapDbError('getReportData', error);
+  }
+}
+
+// ==================== BLIND CASH CLOSURES (FECHO DE CAIXA CEGO) ====================
+
+function mapCashClosure(
+  row: typeof cashClosures.$inferSelect,
+  revealExpected: boolean,
+): CashClosure {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    closedByName: row.closedByName,
+    shiftLabel: row.shiftLabel,
+    openingFloat: toNum(row.openingFloat),
+    countedCash: toNum(row.countedCash),
+    countedMulticaixa: toNum(row.countedMulticaixa),
+    countedTransfer: toNum(row.countedTransfer),
+    countedCard: toNum(row.countedCard),
+    expectedCash: revealExpected ? toNum(row.expectedCash) : null,
+    expectedMulticaixa: revealExpected ? toNum(row.expectedMulticaixa) : null,
+    expectedTransfer: revealExpected ? toNum(row.expectedTransfer) : null,
+    expectedCard: revealExpected ? toNum(row.expectedCard) : null,
+    totalCounted: toNum(row.totalCounted),
+    totalExpected: revealExpected ? toNum(row.totalExpected) : null,
+    difference: revealExpected ? toNum(row.difference) : null,
+    salesCount: row.salesCount,
+    periodStart: row.periodStart.toISOString(),
+    periodEnd: row.periodEnd.toISOString(),
+    notes: row.notes,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export async function listCashClosures(
+  companyId: number,
+  userRole: CompanyRole,
+): Promise<{ closures: CashClosure[]; currentShiftStart: string | null }> {
+  try {
+    const rows = await db
+      .select()
+      .from(cashClosures)
+      .where(eq(cashClosures.companyId, companyId))
+      .orderBy(desc(cashClosures.periodEnd), desc(cashClosures.id))
+      .limit(100);
+
+    const revealExpected = userRole === 'owner' || userRole === 'manager';
+    const currentShiftStart = rows[0] ? rows[0].periodEnd.toISOString() : null;
+
+    return {
+      closures: rows.map((r) => mapCashClosure(r, revealExpected)),
+      currentShiftStart,
+    };
+  } catch (error) {
+    wrapDbError('listCashClosures', error);
+  }
+}
+
+export async function createCashClosure(
+  companyId: number,
+  userId: number,
+  closedByName: string,
+  input: {
+    shiftLabel: string;
+    openingFloat: number;
+    countedCash: number;
+    countedMulticaixa: number;
+    countedTransfer: number;
+    countedCard: number;
+    notes?: string;
+  },
+): Promise<CashClosure> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [lastClosure] = await tx
+        .select()
+        .from(cashClosures)
+        .where(eq(cashClosures.companyId, companyId))
+        .orderBy(desc(cashClosures.periodEnd), desc(cashClosures.id))
+        .limit(1);
+
+      const now = new Date();
+      const periodStart = lastClosure ? lastClosure.periodEnd : new Date(0);
+
+      const shiftSales = await tx
+        .select({
+          paymentMethod: sales.paymentMethod,
+          total: sales.total,
+          saleDate: sales.saleDate,
+        })
+        .from(sales)
+        .where(
+          and(
+            eq(sales.companyId, companyId),
+            eq(sales.status, 'concluida'),
+            gt(sales.saleDate, periodStart),
+          ),
+        );
+
+      let expectedCashSales = 0;
+      let expectedMulticaixa = 0;
+      let expectedTransfer = 0;
+      let expectedCard = 0;
+
+      for (const s of shiftSales) {
+        const amt = toNum(s.total);
+        switch (s.paymentMethod) {
+          case 'dinheiro':
+            expectedCashSales += amt;
+            break;
+          case 'multicaixa':
+            expectedMulticaixa += amt;
+            break;
+          case 'transferencia':
+          case 'pix':
+            expectedTransfer += amt;
+            break;
+          case 'cartao_credito':
+          case 'cartao_debito':
+            expectedCard += amt;
+            break;
+          default:
+            expectedCashSales += amt;
+        }
+      }
+
+      const openingFloat = Math.max(0, input.openingFloat || 0);
+      const expectedCash = openingFloat + expectedCashSales;
+      const countedCash = Math.max(0, input.countedCash || 0);
+      const countedMulticaixa = Math.max(0, input.countedMulticaixa || 0);
+      const countedTransfer = Math.max(0, input.countedTransfer || 0);
+      const countedCard = Math.max(0, input.countedCard || 0);
+
+      const totalExpected = expectedCash + expectedMulticaixa + expectedTransfer + expectedCard;
+      const totalCounted = countedCash + countedMulticaixa + countedTransfer + countedCard;
+      const difference = totalCounted - totalExpected;
+
+      const resolvedStart = lastClosure
+        ? lastClosure.periodEnd
+        : shiftSales.length > 0
+        ? new Date(Math.min(...shiftSales.map((s) => s.saleDate.getTime())))
+        : now;
+
+      const [created] = await tx
+        .insert(cashClosures)
+        .values({
+          companyId,
+          closedByUserId: userId,
+          closedByName: closedByName.trim() || 'Operador',
+          shiftLabel: input.shiftLabel.trim() || 'Turno',
+          openingFloat: toFixed2(openingFloat),
+          countedCash: toFixed2(countedCash),
+          countedMulticaixa: toFixed2(countedMulticaixa),
+          countedTransfer: toFixed2(countedTransfer),
+          countedCard: toFixed2(countedCard),
+          expectedCash: toFixed2(expectedCash),
+          expectedMulticaixa: toFixed2(expectedMulticaixa),
+          expectedTransfer: toFixed2(expectedTransfer),
+          expectedCard: toFixed2(expectedCard),
+          totalCounted: toFixed2(totalCounted),
+          totalExpected: toFixed2(totalExpected),
+          difference: toFixed2(difference),
+          salesCount: shiftSales.length,
+          periodStart: resolvedStart,
+          periodEnd: now,
+          notes: input.notes?.trim() || null,
+        })
+        .returning();
+
+      return mapCashClosure(created, true);
+    });
+  } catch (error) {
+    wrapDbError('createCashClosure', error);
+  }
+}
+
+// ==================== DAILY EXCHANGE RATES (AOA ↔ USD / EUR) ====================
+
+function mapExchangeRate(row: typeof exchangeRates.$inferSelect): ExchangeRate {
+  return {
+    id: row.id,
+    usdToAoa: toNum(row.usdToAoa),
+    eurToAoa: toNum(row.eurToAoa),
+    rateDate: row.rateDate,
+    notes: row.notes,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export async function getExchangeRates(companyId: number): Promise<{
+  latest: ExchangeRate | null;
+  history: ExchangeRate[];
+}> {
+  try {
+    const rows = await db
+      .select()
+      .from(exchangeRates)
+      .where(eq(exchangeRates.companyId, companyId))
+      .orderBy(desc(exchangeRates.createdAt), desc(exchangeRates.id))
+      .limit(30);
+    const mapped = rows.map(mapExchangeRate);
+    return {
+      latest: mapped[0] ?? null,
+      history: mapped,
+    };
+  } catch (error) {
+    wrapDbError('getExchangeRates', error);
+  }
+}
+
+export async function createExchangeRate(
+  companyId: number,
+  userId: number,
+  input: {
+    usdToAoa: number;
+    eurToAoa: number;
+    rateDate?: string;
+    notes?: string;
+  },
+): Promise<ExchangeRate> {
+  try {
+    const [created] = await db
+      .insert(exchangeRates)
+      .values({
+        companyId,
+        updatedByUserId: userId,
+        usdToAoa: input.usdToAoa.toFixed(4),
+        eurToAoa: input.eurToAoa.toFixed(4),
+        rateDate: input.rateDate || isoDateKey(new Date()),
+        notes: input.notes?.trim() || null,
+      })
+      .returning();
+    return mapExchangeRate(created);
+  } catch (error) {
+    wrapDbError('createExchangeRate', error);
+  }
+}
+
+// ==================== STOCK RUPTURE FORECAST (PRO PLAN) ====================
+
+export async function getInventoryForecast(companyId: number): Promise<{
+  windowDays: number;
+  items: StockForecastItem[];
+}> {
+  try {
+    const windowDays = 30;
+    const since = new Date();
+    since.setDate(since.getDate() - windowDays);
+
+    const [activeProducts, soldRows] = await Promise.all([
+      db
+        .select()
+        .from(products)
+        .where(and(eq(products.companyId, companyId), eq(products.active, true)))
+        .orderBy(products.name),
+      db
+        .select({
+          productId: saleItems.productId,
+          qty: sql<number>`COALESCE(SUM(${saleItems.quantity}), 0)::int`,
+        })
+        .from(saleItems)
+        .innerJoin(sales, eq(saleItems.saleId, sales.id))
+        .where(
+          and(
+            eq(sales.companyId, companyId),
+            eq(sales.status, 'concluida'),
+            gte(sales.saleDate, since),
+          ),
+        )
+        .groupBy(saleItems.productId),
+    ]);
+
+    const soldMap = new Map<number, number>();
+    for (const r of soldRows) {
+      if (r.productId !== null) {
+        soldMap.set(r.productId, toNum(r.qty));
+      }
+    }
+
+    const items: StockForecastItem[] = activeProducts.map((p) => {
+      const soldLast30Days = soldMap.get(p.id) ?? 0;
+      const avgDailySales = soldLast30Days / windowDays;
+      const costPrice = toNum(p.costPrice);
+      const salePrice = toNum(p.salePrice);
+
+      let daysOfCover: number | null = null;
+      if (p.stockQuantity <= 0) {
+        daysOfCover = 0;
+      } else if (avgDailySales > 0) {
+        daysOfCover = Math.floor(p.stockQuantity / avgDailySales);
+      }
+
+      let riskLevel: StockRiskLevel = 'sem_giro';
+      if (p.stockQuantity <= 0) {
+        riskLevel = 'esgotado';
+      } else if (daysOfCover !== null && daysOfCover <= 7) {
+        riskLevel = 'critico';
+      } else if (daysOfCover !== null && daysOfCover <= 15) {
+        riskLevel = 'atencao';
+      } else if (p.stockQuantity <= p.minStock) {
+        riskLevel = 'atencao';
+      } else if (daysOfCover !== null) {
+        riskLevel = 'saudavel';
+      }
+
+      const target30Days = Math.ceil(avgDailySales * 30);
+      const targetStock = Math.max(target30Days, p.minStock);
+      const suggestedRestockQty = Math.max(0, targetStock - p.stockQuantity);
+      const estimatedRestockCost = suggestedRestockQty * costPrice;
+
+      return {
+        productId: p.id,
+        sku: p.sku,
+        name: p.name,
+        category: p.category,
+        unit: p.unit,
+        stockQuantity: p.stockQuantity,
+        minStock: p.minStock,
+        costPrice,
+        salePrice,
+        soldLast30Days,
+        avgDailySales,
+        daysOfCover,
+        riskLevel,
+        suggestedRestockQty,
+        estimatedRestockCost,
+      };
+    });
+
+    const riskOrder: Record<StockRiskLevel, number> = {
+      esgotado: 0,
+      critico: 1,
+      atencao: 2,
+      saudavel: 3,
+      sem_giro: 4,
+    };
+
+    items.sort((a, b) => {
+      const diff = riskOrder[a.riskLevel] - riskOrder[b.riskLevel];
+      if (diff !== 0) return diff;
+      const dA = a.daysOfCover ?? 999999;
+      const dB = b.daysOfCover ?? 999999;
+      return dA - dB;
+    });
+
+    return { windowDays, items };
+  } catch (error) {
+    wrapDbError('getInventoryForecast', error);
   }
 }

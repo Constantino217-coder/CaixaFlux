@@ -36,6 +36,10 @@ export interface PlanDefinition {
   hasFinancialModule: boolean;
   hasReportsModule: boolean;
   hasBackupModule: boolean;
+  hasOfflinePos: boolean;
+  hasExchangeRates: boolean;
+  hasStockForecast: boolean;
+  hasBlindCashClosure: boolean;
   features: string[];
 }
 
@@ -44,35 +48,48 @@ export const SUBSCRIPTION_PLANS: Record<PlanCode, PlanDefinition> = {
     code: 'basico',
     name: 'Básico',
     tagline: 'Para pequenos comércios e lojas em início de operação',
-    monthlyPriceAOA: 15000,
+    monthlyPriceAOA: 18000,
     maxUsers: 3,
     maxProducts: 100,
     hasFinancialModule: false,
     hasReportsModule: false,
     hasBackupModule: false,
+    hasOfflinePos: false,
+    hasExchangeRates: false,
+    hasStockForecast: false,
+    hasBlindCashClosure: true,
     features: [
       'Até 3 utilizadores na mesma empresa',
       'Até 100 produtos cadastrados',
       'Ponto de Venda (PDV) com venda sem cliente',
+      'Fecho de Caixa Cego por turno',
       'Histórico de vendas com recibo imprimível',
       'Controle de estoque e movimentações',
       'Cadastro de clientes',
+      'Anexo do comprovativo na assinatura',
     ],
   },
   profissional: {
     code: 'profissional',
     name: 'Profissional',
-    tagline: 'Para empresas que precisam de controle financeiro completo',
-    monthlyPriceAOA: 35000,
+    tagline: 'Para empresas que precisam de controle financeiro e operação resiliente',
+    monthlyPriceAOA: 49000,
     maxUsers: 50,
     maxProducts: 10000,
     hasFinancialModule: true,
     hasReportsModule: true,
     hasBackupModule: true,
+    hasOfflinePos: true,
+    hasExchangeRates: true,
+    hasStockForecast: true,
+    hasBlindCashClosure: true,
     features: [
       'Até 50 utilizadores na mesma empresa',
       'Produtos ilimitados no estoque',
       'Tudo incluído no plano Básico',
+      'PDV Resiliente (Modo Offline com sincronização automática)',
+      'Câmbio Diário Integrado (AOA ↔ USD / EUR)',
+      'Previsão de Ruptura de Estoque e sugestão de compra',
       'Módulo Financeiro (contas a pagar e receber)',
       'Relatórios gerenciais, DRE e gráficos por período',
       'Exportação CSV e Backup completo em JSON',
@@ -128,6 +145,9 @@ export interface SubscriptionPayment {
   status: SubscriptionPaymentStatus;
   reviewedAt: string | null;
   rejectionReason: string | null;
+  hasReceipt?: boolean;
+  receiptName?: string | null;
+  receiptMime?: string | null;
   createdAt: string;
 }
 
@@ -332,6 +352,76 @@ export interface ReportData {
     category: string;
     revenue: number;
     quantity: number;
+  }>;
+}
+
+export interface CashClosure {
+  id: number;
+  companyId: number;
+  closedByName: string;
+  shiftLabel: string;
+  openingFloat: number;
+  countedCash: number;
+  countedMulticaixa: number;
+  countedTransfer: number;
+  countedCard: number;
+  expectedCash: number | null;
+  expectedMulticaixa: number | null;
+  expectedTransfer: number | null;
+  expectedCard: number | null;
+  totalCounted: number;
+  totalExpected: number | null;
+  difference: number | null;
+  salesCount: number;
+  periodStart: string;
+  periodEnd: string;
+  notes: string | null;
+  createdAt: string;
+}
+
+export interface ExchangeRate {
+  id: number;
+  usdToAoa: number;
+  eurToAoa: number;
+  rateDate: string;
+  notes: string | null;
+  createdAt: string;
+}
+
+export type StockRiskLevel = 'esgotado' | 'critico' | 'atencao' | 'saudavel' | 'sem_giro';
+
+export interface StockForecastItem {
+  productId: number;
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  stockQuantity: number;
+  minStock: number;
+  costPrice: number;
+  salePrice: number;
+  soldLast30Days: number;
+  avgDailySales: number;
+  daysOfCover: number | null;
+  riskLevel: StockRiskLevel;
+  suggestedRestockQty: number;
+  estimatedRestockCost: number;
+}
+
+export interface OfflineSaleQueueItem {
+  clientSaleId: string;
+  createdAt: string;
+  customerId: number | null;
+  customerName: string;
+  paymentMethod: PaymentMethod;
+  discount: number;
+  notes?: string;
+  total: number;
+  items: Array<{
+    productId: number;
+    productName: string;
+    quantity: number;
+    unitPrice: number;
   }>;
 }
 

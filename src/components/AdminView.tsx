@@ -3,9 +3,11 @@ import {
   ArrowLeft,
   Check,
   Clock,
+  FileText,
   X,
   XCircle,
 } from 'lucide-react';
+import { ReceiptPreviewModal } from './ReceiptPreviewModal';
 import type { AdminOverview, SubscriptionPayment } from '../shared/types';
 import {
   SUBSCRIPTION_PLANS,
@@ -34,6 +36,7 @@ export function AdminView({
   onBack,
 }: AdminViewProps) {
   const [rejectTarget, setRejectTarget] = useState<SubscriptionPayment | null>(null);
+  const [previewPayment, setPreviewPayment] = useState<SubscriptionPayment | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -179,6 +182,16 @@ export function AdminView({
                         {p.paymentMethod === 'multicaixa' ? 'Multicaixa' : 'Transferência'}
                         {p.notes ? ` · ${p.notes}` : ''}
                       </div>
+                      {p.hasReceipt && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewPayment(p)}
+                          className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>Ver comprovativo</span>
+                        </button>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
                       {p.status === 'confirmado' ? (
@@ -366,6 +379,15 @@ export function AdminView({
             </div>
           </form>
         </div>
+      )}
+
+      {previewPayment && (
+        <ReceiptPreviewModal
+          paymentId={previewPayment.id}
+          receiptName={previewPayment.receiptName}
+          receiptMime={previewPayment.receiptMime}
+          onClose={() => setPreviewPayment(null)}
+        />
       )}
     </div>
   );

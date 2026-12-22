@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BarChart3,
   Box,
+  Calculator,
   CreditCard,
   LayoutDashboard,
   Lock,
@@ -19,19 +20,23 @@ import {
 import { auth, authFetch, logOut } from './lib/firebase';
 import type {
   AdminOverview,
+  CashClosure,
   CompanyInvite,
   CompanyMember,
   CurrencyCode,
   Customer,
   DashboardSummary,
+  ExchangeRate,
   FinancialEntry,
   FinancialStatus,
   FinancialType,
+  OfflineSaleQueueItem,
   PaymentMethod,
   PlanCode,
   Product,
   ReportData,
   Sale,
+  StockForecastItem,
   StockMovement,
   SubscriptionPayment,
   SubscriptionPaymentMethod,
@@ -53,11 +58,13 @@ import { SalesView } from './components/SalesView';
 import { InventoryView } from './components/InventoryView';
 import { FinancialView } from './components/FinancialView';
 import { ReportsView } from './components/ReportsView';
+import { CashClosuresView } from './components/CashClosuresView';
 
 type ActiveTab =
   | 'dashboard'
   | 'pos'
   | 'sales'
+  | 'cash'
   | 'inventory'
   | 'financial'
   | 'reports'
@@ -74,6 +81,7 @@ const BASE_NAV_ITEMS: Array<{
   { id: 'dashboard', label: 'Visão Geral', icon: LayoutDashboard },
   { id: 'pos', label: 'Ponto de Venda', icon: ShoppingBag },
   { id: 'sales', label: 'Vendas', icon: ReceiptText },
+  { id: 'cash', label: 'Fecho de Caixa', icon: Calculator },
   { id: 'inventory', label: 'Estoque', icon: Box },
   { id: 'financial', label: 'Financeiro', icon: Wallet, proOnly: true },
   { id: 'reports', label: 'Relatórios', icon: BarChart3, proOnly: true },
@@ -93,6 +101,10 @@ const TAB_TITLES: Record<ActiveTab, { title: string; subtitle: string }> = {
   sales: {
     title: 'Histórico de Vendas',
     subtitle: 'Consulte recibos, margens por pedido e realize estornos',
+  },
+  cash: {
+    title: 'Fecho de Caixa Cego',
+    subtitle: 'Encerre turnos com contagem cega e auditoria automática de diferenças',
   },
   inventory: {
     title: 'Controle de Estoque',
@@ -140,6 +152,18 @@ export default function App() {
   const [teamMembers, setTeamMembers] = useState<CompanyMember[]>([]);
   const [teamInvites, setTeamInvites] = useState<CompanyInvite[]>([]);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
+  const [cashClosures, setCashClosures] = useState<CashClosure[]>([]);
+  const [currentShiftStart, setCurrentShiftStart] = useState<string | null>(null);
+  const [latestExchangeRate, setLatestExchangeRate] = useState<ExchangeRate | null>(null);
+  const [exchangeRateHistory, setExchangeRateHistory] = useState<ExchangeRate[]>([]);
+  const [forecastItems, setForecastItems] = useState<StockForecastItem[]>([]);
+  const [loadingForecast, setLoadingForecast] = useState(false);
+
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [offlineQueue, setOfflineQueue] = useState<OfflineSaleQueueItem[]>([]);
+  const [syncingOffline, setSyncingOffline] = useState(false);
 
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
@@ -225,29 +249,56 @@ export default function App() {
         readJson('/api/sales'),
         readJson('/api/company/team'),
         readJson('/api/subscription/payments'),
+        readJson('/api/cash-closures'),
       ];
       if (planCode === 'profissional') {
         requests.push(readJson('/api/financial'));
+        requests.push(readJson('/api/exchange-rates'));
       }
       const results = (await Promise.all(requests)) as Array<Record<string, unknown>>;
       setDashboard(results[0] as unknown as DashboardSummary);
-      setProducts((results[1].products as Product[]) ?? []);
+      const nextProducts = (results[1].products as Product[]) ?? [];
+      const nextCustomers = (results[3].customers as Customer[]) ?? [];
+      setProducts(nextProducts);
       setMovements((results[2].movements as StockMovement[]) ?? []);
-      setCustomers((results[3].customers as Customer[]) ?? []);
+      setCustomers(nextCustomers);
       setSales((results[4].sales as Sale[]) ?? []);
       const teamData = results[5] as { members: CompanyMember[]; invites: CompanyInvite[] };
       setTeamMembers(teamData.members ?? []);
       setTeamInvites(teamData.invites ?? []);
       setCompanyPayments((results[6].payments as SubscriptionPayment[]) ?? []);
-      if (planCode === 'profissional' && results[7]) {
-        setFinancialEntries((results[7].entries as FinancialEntry[]) ?? []);
+      const cashData = results[7] as { closures: CashClosure[]; currentShiftStart: string | null };
+      setCashClosures(cashData?.closures ?? []);
+      setCurrentShiftStart(cashData?.currentShiftStart ?? null);
+      if (planCode === 'profissional' && results[8]) {
+        setFinancialEntries((results[8].entries as FinancialEntry[]) ?? []);
       } else {
         setFinancialEntries([]);
+      }
+      if (planCode === 'profissional' && results[9]) {
+        const rateData = results[9] as { latest: ExchangeRate | null; history: ExchangeRate[] };
+        setLatestExchangeRate(rateData.latest ?? null);
+        setExchangeRateHistory(rateData.history ?? []);
+      } else {
+        setLatestExchangeRate(null);
+        setExchangeRateHistory([]);
       }
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Erro ao carregar dados da empresa.');
     } finally {
       setLoadingData(false);
+    }
+  }, []);
+
+  const loadForecast = useCallback(async () => {
+    setLoadingForecast(true);
+    try {
+      const data = await readJson('/api/inventory/forecast');
+      setForecastItems(data.items ?? []);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Erro ao calcular previsão de estoque.');
+    } finally {
+      setLoadingForecast(false);
     }
   }, []);
 
@@ -304,6 +355,115 @@ export default function App() {
     }
   }, [authReady, firebaseUser, profile?.isPlatformAdmin, activeTab, adminOverlayOpen, loadAdminOverview]);
 
+  // Online/offline listeners and Pro offline queue persistence
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    const cid = profile?.companyId;
+    if (!cid || !isProPlan) return;
+    try {
+      const rawQueue = localStorage.getItem(`caixaflux_offline_queue_${cid}`);
+      if (rawQueue) {
+        const parsed = JSON.parse(rawQueue);
+        if (Array.isArray(parsed)) setOfflineQueue(parsed);
+      }
+      if (products.length === 0) {
+        const rawCache = localStorage.getItem(`caixaflux_catalog_${cid}`);
+        if (rawCache) {
+          const cached = JSON.parse(rawCache);
+          if (Array.isArray(cached.products)) setProducts(cached.products);
+          if (Array.isArray(cached.customers)) setCustomers(cached.customers);
+        }
+      }
+    } catch {
+      // ignore corrupted local storage cache
+    }
+  }, [profile?.companyId, isProPlan]);
+
+  useEffect(() => {
+    const cid = profile?.companyId;
+    if (!cid || !isProPlan) return;
+    if (products.length > 0 || customers.length > 0) {
+      try {
+        localStorage.setItem(
+          `caixaflux_catalog_${cid}`,
+          JSON.stringify({ products, customers, updatedAt: new Date().toISOString() }),
+        );
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }, [profile?.companyId, isProPlan, products, customers]);
+
+  const persistOfflineQueue = useCallback(
+    (items: OfflineSaleQueueItem[]) => {
+      setOfflineQueue(items);
+      const cid = profile?.companyId;
+      if (!cid) return;
+      try {
+        localStorage.setItem(`caixaflux_offline_queue_${cid}`, JSON.stringify(items));
+      } catch {
+        // ignore quota errors
+      }
+    },
+    [profile?.companyId],
+  );
+
+  const syncOfflineQueue = useCallback(async () => {
+    if (!isProPlan || !isOnline || offlineQueue.length === 0 || syncingOffline) return;
+    setSyncingOffline(true);
+    const remaining: OfflineSaleQueueItem[] = [];
+    let syncedCount = 0;
+
+    for (const qItem of offlineQueue) {
+      try {
+        await readJson('/api/sales', {
+          method: 'POST',
+          body: JSON.stringify({
+            customerId: qItem.customerId,
+            customerName: qItem.customerName,
+            paymentMethod: qItem.paymentMethod,
+            discount: qItem.discount,
+            notes: qItem.notes,
+            clientSaleId: qItem.clientSaleId,
+            items: qItem.items.map((it) => ({
+              productId: it.productId,
+              quantity: it.quantity,
+              unitPrice: it.unitPrice,
+            })),
+          }),
+        });
+        syncedCount += 1;
+      } catch {
+        remaining.push(qItem);
+      }
+    }
+
+    persistOfflineQueue(remaining);
+    setSyncingOffline(false);
+    if (syncedCount > 0) {
+      showToast(`${syncedCount} venda(s) offline sincronizada(s) com sucesso.`);
+      if (profile?.subscription?.planCode) {
+        await loadOperationalData(profile.subscription.planCode);
+      }
+    }
+  }, [isProPlan, isOnline, offlineQueue, syncingOffline, persistOfflineQueue, showToast, profile?.subscription?.planCode, loadOperationalData]);
+
+  useEffect(() => {
+    if (isOnline && isProPlan && offlineQueue.length > 0 && hasActiveSubscription) {
+      void syncOfflineQueue();
+    }
+  }, [isOnline, isProPlan, offlineQueue.length, hasActiveSubscription]);
+
   const refreshAfterMutation = useCallback(async () => {
     if (!hasActiveSubscription || !profile?.subscription?.planCode) return;
     await loadOperationalData(profile.subscription.planCode);
@@ -342,6 +502,9 @@ export default function App() {
     referenceCode: string;
     payerName: string;
     notes?: string;
+    receiptName?: string;
+    receiptMime?: string;
+    receiptData?: string;
   }) => {
     const res = await readJson('/api/subscription/payments', {
       method: 'POST',
@@ -491,12 +654,88 @@ export default function App() {
     paymentMethod: PaymentMethod;
     discount: number;
     notes?: string;
+    clientSaleId?: string;
     items: Array<{ productId: number; quantity: number; unitPrice: number }>;
-  }): Promise<Sale> => {
-    const res = await readJson('/api/sales', { method: 'POST', body: JSON.stringify(payload) });
-    showToast(`Venda ${res.sale.saleNumber} registrada.`);
+  }): Promise<Sale | { queued: true; item: OfflineSaleQueueItem }> => {
+    const enqueueOffline = (): { queued: true; item: OfflineSaleQueueItem } => {
+      const subtotal = payload.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+      const qItem: OfflineSaleQueueItem = {
+        clientSaleId: payload.clientSaleId || `pos-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        createdAt: new Date().toISOString(),
+        customerId: payload.customerId ?? null,
+        customerName: payload.customerName || 'Cliente Balcão',
+        paymentMethod: payload.paymentMethod,
+        discount: payload.discount,
+        notes: payload.notes,
+        total: Math.max(0, subtotal - payload.discount),
+        items: payload.items.map((it) => ({
+          productId: it.productId,
+          productName: products.find((p) => p.id === it.productId)?.name || 'Produto',
+          quantity: it.quantity,
+          unitPrice: it.unitPrice,
+        })),
+      };
+      persistOfflineQueue([...offlineQueue, qItem]);
+      // Decrement local preview stock so operator does not oversell while offline
+      setProducts((prev) =>
+        prev.map((p) => {
+          const match = payload.items.find((it) => it.productId === p.id);
+          return match
+            ? { ...p, stockQuantity: Math.max(0, p.stockQuantity - match.quantity) }
+            : p;
+        }),
+      );
+      showToast('Sem ligação: venda guardada localmente para sincronizar depois.');
+      return { queued: true, item: qItem };
+    };
+
+    if (isProPlan && !isOnline) {
+      return enqueueOffline();
+    }
+
+    try {
+      const res = await readJson('/api/sales', { method: 'POST', body: JSON.stringify(payload) });
+      showToast(`Venda ${res.sale.saleNumber} registrada.`);
+      await refreshAfterMutation();
+      return res.sale;
+    } catch (err) {
+      if (isProPlan && err instanceof TypeError) {
+        setIsOnline(false);
+        return enqueueOffline();
+      }
+      throw err;
+    }
+  };
+
+  const handleCreateCashClosure = async (payload: {
+    shiftLabel: string;
+    openingFloat: number;
+    countedCash: number;
+    countedMulticaixa: number;
+    countedTransfer: number;
+    countedCard: number;
+    notes?: string;
+  }): Promise<CashClosure> => {
+    const res = await readJson('/api/cash-closures', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    showToast('Fecho de caixa cego registado.');
     await refreshAfterMutation();
-    return res.sale;
+    return res.closure;
+  };
+
+  const handleSaveExchangeRate = async (payload: {
+    usdToAoa: number;
+    eurToAoa: number;
+    notes?: string;
+  }) => {
+    await readJson('/api/exchange-rates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    showToast('Taxa de câmbio diária atualizada.');
+    await refreshAfterMutation();
   };
 
   const handleCancelSale = async (saleId: number) => {
@@ -872,6 +1111,12 @@ export default function App() {
               onCreateSale={handleCreateSale}
               onCreateCustomer={handleCreateCustomer}
               onNavigateInventory={() => setActiveTab('inventory')}
+              isProPlan={isProPlan}
+              exchangeRate={latestExchangeRate}
+              isOnline={isOnline}
+              offlineQueueCount={offlineQueue.length}
+              syncingOffline={syncingOffline}
+              onSyncOffline={syncOfflineQueue}
             />
           )}
 
@@ -882,6 +1127,17 @@ export default function App() {
               currency={currency}
               onCancelSale={handleCancelSale}
               onNavigatePos={() => setActiveTab('pos')}
+            />
+          )}
+
+          {activeTab === 'cash' && profile && (
+            <CashClosuresView
+              closures={cashClosures}
+              currentShiftStart={currentShiftStart}
+              userRole={profile.role}
+              loading={loadingData}
+              currency={currency}
+              onCreateClosure={handleCreateCashClosure}
             />
           )}
 
@@ -898,6 +1154,11 @@ export default function App() {
               onAdjustStock={handleAdjustStock}
               onCreateCustomer={handleCreateCustomer}
               onDeleteCustomer={handleDeleteCustomer}
+              isProPlan={isProPlan}
+              forecastItems={forecastItems}
+              loadingForecast={loadingForecast}
+              onUpgradeClick={() => setActiveTab('subscription')}
+              onOpenForecast={() => void loadForecast()}
             />
           )}
 
@@ -910,6 +1171,10 @@ export default function App() {
                 onCreateEntry={handleCreateEntry}
                 onToggleStatus={handleToggleEntryStatus}
                 onDeleteEntry={handleDeleteEntry}
+                userRole={profile?.role ?? 'seller'}
+                latestExchangeRate={latestExchangeRate}
+                exchangeRateHistory={exchangeRateHistory}
+                onSaveExchangeRate={handleSaveExchangeRate}
               />
             ) : (
               renderUpgradeCard('o módulo Financeiro')

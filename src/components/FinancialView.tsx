@@ -8,8 +8,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ExchangeRatesPanel } from './ExchangeRatesPanel';
 import type {
+  CompanyRole,
   CurrencyCode,
+  ExchangeRate,
   FinancialEntry,
   FinancialStatus,
   FinancialType,
@@ -38,6 +41,14 @@ interface FinancialViewProps {
   }) => Promise<void>;
   onToggleStatus: (id: number, status: FinancialStatus) => Promise<void>;
   onDeleteEntry: (id: number) => Promise<void>;
+  userRole: CompanyRole;
+  latestExchangeRate: ExchangeRate | null;
+  exchangeRateHistory: ExchangeRate[];
+  onSaveExchangeRate: (payload: {
+    usdToAoa: number;
+    eurToAoa: number;
+    notes?: string;
+  }) => Promise<void>;
 }
 
 export function FinancialView({
@@ -47,7 +58,12 @@ export function FinancialView({
   onCreateEntry,
   onToggleStatus,
   onDeleteEntry,
+  userRole,
+  latestExchangeRate,
+  exchangeRateHistory,
+  onSaveExchangeRate,
 }: FinancialViewProps) {
+  const [subTab, setSubTab] = useState<'lancamentos' | 'cambio'>('lancamentos');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'todos' | FinancialType>('todos');
   const [statusFilter, setStatusFilter] = useState<'todos' | FinancialStatus>('todos');
@@ -157,6 +173,35 @@ export function FinancialView({
 
   return (
     <div className="space-y-5">
+      <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg w-fit">
+        {([
+          ['lancamentos', 'Lançamentos'],
+          ['cambio', 'Câmbio Diário (AOA ↔ USD/EUR)'],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setSubTab(key)}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              subTab === key
+                ? 'bg-white text-[#0F172A] shadow-xs'
+                : 'text-slate-600 hover:text-[#0F172A]'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {subTab === 'cambio' ? (
+        <ExchangeRatesPanel
+          latest={latestExchangeRate}
+          history={exchangeRateHistory}
+          userRole={userRole}
+          onSaveRate={onSaveExchangeRate}
+        />
+      ) : (
+        <>
       {/* Cashflow KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-[#E4E7EC] rounded-lg px-5 py-4">
@@ -512,6 +557,8 @@ export function FinancialView({
             </div>
           </form>
         </div>
+      )}
+        </>
       )}
     </div>
   );

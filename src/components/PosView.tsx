@@ -4,13 +4,17 @@ import {
   Minus,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Trash2,
   UserPlus,
+  WifiOff,
 } from 'lucide-react';
 import type {
   CurrencyCode,
   Customer,
+  ExchangeRate,
+  OfflineSaleQueueItem,
   PaymentMethod,
   Product,
   Sale,
@@ -31,10 +35,17 @@ interface PosViewProps {
     paymentMethod: PaymentMethod;
     discount: number;
     notes?: string;
+    clientSaleId?: string;
     items: Array<{ productId: number; quantity: number; unitPrice: number }>;
-  }) => Promise<Sale>;
+  }) => Promise<Sale | { queued: true; item: OfflineSaleQueueItem }>;
   onCreateCustomer: (payload: { name: string; phone?: string; email?: string }) => Promise<Customer>;
   onNavigateInventory: () => void;
+  isProPlan: boolean;
+  exchangeRate: ExchangeRate | null;
+  isOnline: boolean;
+  offlineQueueCount: number;
+  syncingOffline: boolean;
+  onSyncOffline: () => Promise<void>;
 }
 
 interface CartLine {
@@ -50,6 +61,12 @@ export function PosView({
   onCreateSale,
   onCreateCustomer,
   onNavigateInventory,
+  isProPlan,
+  exchangeRate,
+  isOnline,
+  offlineQueueCount,
+  syncingOffline,
+  onSyncOffline,
 }: PosViewProps) {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Todas');
@@ -61,6 +78,7 @@ export function PosView({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastSale, setLastSale] = useState<Sale | null>(null);
+  const [lastQueuedSale, setLastQueuedSale] = useState<OfflineSaleQueueItem | null>(null);
 
   // Quick customer form
   const [showNewCustomer, setShowNewCustomer] = useState(false);
@@ -170,19 +188,26 @@ export function PosView({
       const chosenCustomer = customerId
         ? customers.find((c) => String(c.id) === customerId)
         : undefined;
-      const sale = await onCreateSale({
+      const result = await onCreateSale({
         customerId: chosenCustomer?.id ?? null,
         customerName: chosenCustomer?.name ?? 'Cliente Balcão',
         paymentMethod,
         discount,
         notes: notes.trim() || undefined,
+        clientSaleId: isProPlan ? `pos-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : undefined,
         items: cart.map((l) => ({
           productId: l.product.id,
           quantity: l.quantity,
           unitPrice: l.unitPrice,
         })),
       });
-      setLastSale(sale);
+      if ('queued' in result) {
+        setLastQueuedSale(result.item);
+        setLastSale(null);
+      } else {
+        setLastSale(result);
+        setLastQueuedSale(null);
+      }
       setCart([]);
       setDiscountInput('');
       setNotes('');
@@ -193,6 +218,47 @@ export function PosView({
       setSubmitting(false);
     }
   };
+
+  if (lastQueuedSale) {
+    return (
+      <div className="max-w-lg mx-auto bg-white border border-[#E4E7EC] rounded-xl p-8">
+        <div className="flex items-center gap-3 pb-5 border-b border-[#E4E7EC]">
+          <WifiOff className="w-6 h-6 text-amber-700 shrink-0" strokeWidth={1.75} />
+          <div>
+            <h2 className="font-display text-lg font-semibold text-[#0F172A]">
+              Venda guardada localmente
+            </h2>
+            <p className="text-xs text-slate-500">
+              Será sincronizada automaticamente com o servidor assim que a ligação voltar.
+            </p>
+          </div>
+        </div>
+        <div className="py-5 space-y-2 text-sm border-b border-[#E4E7EC]">
+          <div className="flex justify-between">
+            <span className="text-slate-500">Cliente</span>
+            <span className="font-medium text-[#0F172A]">{lastQueuedSale.customerName}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-500">Pagamento</span>
+            <span className="text-slate-800">{PAYMENT_METHOD_LABELS[lastQueuedSale.paymentMethod]}</span>
+          </div>
+          <div className="flex justify-between font-semibold text-[#0F172A] pt-2 border-t border-[#F1F5F9]">
+            <span>Total</span>
+            <span className="font-mono tabular-nums">{formatMoney(lastQueuedSale.total, currency)}</span>
+          </div>
+        </div>
+        <div className="mt-6 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setLastQueuedSale(null)}
+            className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] rounded-lg cursor-pointer"
+          >
+            Nova venda
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (lastSale) {
     return (
@@ -275,8 +341,33 @@ export function PosView({
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-      {/* Left: product catalog */}
+    <div className="space-y-4">
+      {isProPlan && (!isOnline || offlineQueueCount > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-4 py-3 text-xs">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 shrink-0" />
+            <span>
+              {!isOnline
+                ? 'Modo Offline ativo — as vendas são guardadas neste dispositivo e sincronizadas quando a internet voltar.'
+                : `${offlineQueueCount} venda(s) offline aguardando sincronização com o servidor.`}
+            </span>
+          </div>
+          {isOnline && offlineQueueCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void onSyncOffline()}
+              disabled={syncingOffline}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] disabled:opacity-60 rounded-md cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingOffline ? 'animate-spin' : ''}`} />
+              <span>{syncingOffline ? 'Sincronizando...' : 'Sincronizar agora'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        {/* Left: product catalog */}
       <div className="lg:col-span-7 flex flex-col gap-4">
         <div className="bg-white border border-[#E4E7EC] rounded-lg p-4 space-y-3">
           <div className="relative">
@@ -586,6 +677,12 @@ export function PosView({
               <span>Total</span>
               <span className="font-mono tabular-nums">{formatMoney(total, currency)}</span>
             </div>
+            {isProPlan && exchangeRate && currency === 'AOA' && total > 0 && (
+              <div className="flex justify-end gap-3 text-[11px] font-mono text-slate-500 tabular-nums">
+                <span>≈ {formatMoney(total / exchangeRate.usdToAoa, 'USD')}</span>
+                <span>≈ {formatMoney(total / exchangeRate.eurToAoa, 'EUR')}</span>
+              </div>
+            )}
           </div>
 
           {error && (
@@ -605,6 +702,7 @@ export function PosView({
               : `Finalizar Venda · ${formatMoney(total, currency)}`}
           </button>
         </div>
+      </div>
       </div>
     </div>
   );

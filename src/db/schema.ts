@@ -88,6 +88,9 @@ export const subscriptionPayments = pgTable('subscription_payments', {
   }),
   reviewedAt: timestamp('reviewed_at'),
   rejectionReason: text('rejection_reason'),
+  receiptName: text('receipt_name'),
+  receiptMime: text('receipt_mime'),
+  receiptData: text('receipt_data'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -167,6 +170,7 @@ export const sales = pgTable('sales', {
   total: numeric('total', { precision: 12, scale: 2 }).notNull(),
   totalCost: numeric('total_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
   notes: text('notes'),
+  clientSaleId: text('client_sale_id'),
   saleDate: timestamp('sale_date').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -206,6 +210,50 @@ export const financialEntries = pgTable('financial_entries', {
   status: text('status').notNull().default('pago'), // 'pago' | 'pendente'
   dueDate: text('due_date').notNull(), // YYYY-MM-DD
   paidDate: text('paid_date'), // YYYY-MM-DD
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const cashClosures = pgTable('cash_closures', {
+  id: serial('id').primaryKey(),
+  companyId: integer('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  closedByUserId: integer('closed_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  closedByName: text('closed_by_name').notNull(),
+  shiftLabel: text('shift_label').notNull(),
+  openingFloat: numeric('opening_float', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  countedCash: numeric('counted_cash', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  countedMulticaixa: numeric('counted_multicaixa', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  countedTransfer: numeric('counted_transfer', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  countedCard: numeric('counted_card', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  expectedCash: numeric('expected_cash', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  expectedMulticaixa: numeric('expected_multicaixa', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  expectedTransfer: numeric('expected_transfer', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  expectedCard: numeric('expected_card', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  totalCounted: numeric('total_counted', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  totalExpected: numeric('total_expected', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  difference: numeric('difference', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  salesCount: integer('sales_count').notNull().default(0),
+  periodStart: timestamp('period_start').notNull(),
+  periodEnd: timestamp('period_end').defaultNow().notNull(),
+  notes: text('notes'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const exchangeRates = pgTable('exchange_rates', {
+  id: serial('id').primaryKey(),
+  companyId: integer('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  updatedByUserId: integer('updated_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  usdToAoa: numeric('usd_to_aoa', { precision: 12, scale: 4 }).notNull(),
+  eurToAoa: numeric('eur_to_aoa', { precision: 12, scale: 4 }).notNull(),
+  rateDate: text('rate_date').notNull(), // YYYY-MM-DD
+  notes: text('notes'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

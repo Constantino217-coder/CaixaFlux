@@ -10,8 +10,10 @@ import {
   adminReviewSubscriptionPayment,
   adminToggleCompanySuspension,
   cancelSale,
+  createCashClosure,
   createCompanyForUser,
   createCustomer,
+  createExchangeRate,
   createFinancialEntry,
   createProduct,
   createSale,
@@ -21,9 +23,13 @@ import {
   generateCompanyBackup,
   getAdminOverview,
   getDashboardSummary,
+  getExchangeRates,
+  getInventoryForecast,
   getOrCreateUser,
   getReportData,
+  getSubscriptionPaymentReceipt,
   inviteCompanyMember,
+  listCashClosures,
   listCompanyPayments,
   listCompanyTeam,
   listCustomers,
@@ -46,7 +52,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env['PORT'] ?? 3000);
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok' });
@@ -150,12 +156,39 @@ const settingsSchema = z.object({
   phone: z.string().max(40).optional(),
 });
 
+const ALLOWED_RECEIPT_MIMES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+] as const;
+
 const paymentSubmitSchema = z.object({
   planCode: z.enum(['basico', 'profissional']),
   paymentMethod: z.enum(['multicaixa', 'transferencia']),
   referenceCode: z.string().min(3).max(100),
   payerName: z.string().min(2).max(140),
   notes: z.string().max(400).optional(),
+  receiptName: z.string().max(180).optional(),
+  receiptMime: z.enum(ALLOWED_RECEIPT_MIMES).optional(),
+  receiptData: z.string().max(3_200_000).optional(),
+});
+
+const cashClosureSchema = z.object({
+  shiftLabel: z.string().min(1).max(60),
+  openingFloat: z.coerce.number().min(0).max(999999999).default(0),
+  countedCash: z.coerce.number().min(0).max(999999999).default(0),
+  countedMulticaixa: z.coerce.number().min(0).max(999999999).default(0),
+  countedTransfer: z.coerce.number().min(0).max(999999999).default(0),
+  countedCard: z.coerce.number().min(0).max(999999999).default(0),
+  notes: z.string().max(400).optional(),
+});
+
+const exchangeRateSchema = z.object({
+  usdToAoa: z.coerce.number().positive().max(1_000_000),
+  eurToAoa: z.coerce.number().positive().max(1_000_000),
+  rateDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  notes: z.string().max(240).optional(),
 });
 
 const inviteSchema = z.object({
@@ -218,6 +251,7 @@ const saleCreateSchema = z.object({
   ]),
   discount: z.coerce.number().min(0).max(999999999).default(0),
   notes: z.string().max(400).optional(),
+  clientSaleId: z.string().min(4).max(120).optional(),
   items: z
     .array(
       z.object({
@@ -356,7 +390,33 @@ app.post('/api/subscription/payments', requireAuth, async (req: AuthRequest, res
       res.status(400).json({ error: 'Crie ou associe-se a uma empresa primeiro.' });
       return;
     }
-    const result = await submitSubscriptionPayment(profile.companyId, profile.id, parsed.data);
+
+    // Validate optional receipt attachment format and decoded size (max 2 MB)
+    const { receiptData, receiptMime, receiptName } = parsed.data;
+    if (receiptData) {
+      if (!receiptMime) {
+        res.status(400).json({ error: 'Formato do comprovativo inválido.' });
+        return;
+      }
+      const expectedPrefix = `data:${receiptMime};base64,`;
+      if (!receiptData.startsWith(expectedPrefix)) {
+        res.status(400).json({ error: 'Tipo de ficheiro do comprovativo não permitido. Use PNG, JPG, WebP ou PDF.' });
+        return;
+      }
+      const base64Body = receiptData.slice(expectedPrefix.length);
+      const estimatedBytes = Math.ceil((base64Body.length * 3) / 4);
+      if (estimatedBytes > 2 * 1024 * 1024) {
+        res.status(400).json({ error: 'O comprovativo deve ter no máximo 2 MB.' });
+        return;
+      }
+    }
+
+    const result = await submitSubscriptionPayment(profile.companyId, profile.id, {
+      ...parsed.data,
+      receiptName: receiptData ? (receiptName || 'comprovativo').replace(/[^a-zA-Z0-9._-]/g, '_') : undefined,
+      receiptMime: receiptData ? receiptMime : undefined,
+      receiptData: receiptData || undefined,
+    });
     if ('error' in result) {
       res.status(400).json({ error: result.error });
       return;
@@ -366,6 +426,41 @@ app.post('/api/subscription/payments', requireAuth, async (req: AuthRequest, res
   } catch (err) {
     console.error('POST /api/subscription/payments error:', err);
     res.status(500).json({ error: 'Erro ao registar comprovativo de pagamento.' });
+  }
+});
+
+app.get('/api/subscription/payments/:id/receipt', requireAuth, async (req: AuthRequest, res: Response) => {
+  const id = parseIdParam(String(req.params['id']));
+  if (!id) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  try {
+    const profile = await resolveProfile(req);
+    const receipt = await getSubscriptionPaymentReceipt(id);
+    if (!receipt) {
+      res.status(404).json({ error: 'Comprovativo não encontrado.' });
+      return;
+    }
+    if (!profile.isPlatformAdmin && profile.companyId !== receipt.companyId) {
+      res.status(403).json({ error: 'Sem permissão para aceder a este comprovativo.' });
+      return;
+    }
+    const prefix = `data:${receipt.receiptMime};base64,`;
+    const base64Body = receipt.receiptData.startsWith(prefix)
+      ? receipt.receiptData.slice(prefix.length)
+      : receipt.receiptData;
+    const buffer = Buffer.from(base64Body, 'base64');
+    res.setHeader('Content-Type', receipt.receiptMime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${receipt.receiptName.replace(/[^a-zA-Z0-9._-]/g, '_')}"`,
+    );
+    res.send(buffer);
+  } catch (err) {
+    console.error('GET /api/subscription/payments/:id/receipt error:', err);
+    res.status(500).json({ error: 'Erro ao carregar comprovativo.' });
   }
 });
 
@@ -841,6 +936,84 @@ app.delete('/api/financial/:id', requireAuth, requireActiveSubscription, require
   } catch (err) {
     console.error('DELETE /api/financial/:id error:', err);
     res.status(500).json({ error: 'Erro ao excluir lançamento.' });
+  }
+});
+
+// ==================== BLIND CASH CLOSURES (BÁSICO & PROFISSIONAL) ====================
+
+app.get('/api/cash-closures', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  try {
+    const data = await listCashClosures(req.profile!.companyId!, req.profile!.role);
+    res.json(data);
+  } catch (err) {
+    console.error('GET /api/cash-closures error:', err);
+    res.status(500).json({ error: 'Erro ao carregar fechos de caixa.' });
+  }
+});
+
+app.post('/api/cash-closures', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  const parsed = cashClosureSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Verifique os valores declarados para o fecho de caixa.' });
+    return;
+  }
+  try {
+    const closedByName =
+      req.profile!.displayName || req.profile!.email || 'Operador';
+    const closure = await createCashClosure(
+      req.profile!.companyId!,
+      req.profile!.id,
+      closedByName,
+      parsed.data,
+    );
+    res.status(201).json({ closure });
+  } catch (err) {
+    console.error('POST /api/cash-closures error:', err);
+    res.status(500).json({ error: 'Erro ao registar fecho de caixa.' });
+  }
+});
+
+// ==================== DAILY EXCHANGE RATES (PRO PLAN) ====================
+
+app.get('/api/exchange-rates', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
+  try {
+    const data = await getExchangeRates(req.profile!.companyId!);
+    res.json(data);
+  } catch (err) {
+    console.error('GET /api/exchange-rates error:', err);
+    res.status(500).json({ error: 'Erro ao carregar taxas de câmbio.' });
+  }
+});
+
+app.post('/api/exchange-rates', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
+  const profile = req.profile!;
+  if (profile.role !== 'owner' && profile.role !== 'manager') {
+    res.status(403).json({ error: 'Apenas proprietários ou gestores podem atualizar a taxa de câmbio.' });
+    return;
+  }
+  const parsed = exchangeRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Informe taxas de câmbio válidas maiores que zero.' });
+    return;
+  }
+  try {
+    const rate = await createExchangeRate(profile.companyId!, profile.id, parsed.data);
+    res.status(201).json({ rate });
+  } catch (err) {
+    console.error('POST /api/exchange-rates error:', err);
+    res.status(500).json({ error: 'Erro ao salvar taxa de câmbio.' });
+  }
+});
+
+// ==================== INVENTORY RUPTURE FORECAST (PRO PLAN) ====================
+
+app.get('/api/inventory/forecast', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
+  try {
+    const forecast = await getInventoryForecast(req.profile!.companyId!);
+    res.json(forecast);
+  } catch (err) {
+    console.error('GET /api/inventory/forecast error:', err);
+    res.status(500).json({ error: 'Erro ao calcular previsão de ruptura de estoque.' });
   }
 });
 
