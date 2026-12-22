@@ -42,7 +42,10 @@ import type {
 } from '../shared/types.ts';
 import { PAYMENT_METHOD_SHORT, SUBSCRIPTION_PLANS } from '../shared/types.ts';
 
-const PLATFORM_ADMIN_EMAILS = ['machadoandy2007@gmail.com'];
+const PLATFORM_ADMIN_EMAILS = [
+  'machadoandy2007@gmail.com',
+  'nullgroupoficial@gmail.com',
+];
 
 function toNum(v: unknown): number {
   const n = Number(v);

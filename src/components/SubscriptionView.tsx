@@ -242,12 +242,14 @@ export function SubscriptionView({
                     {MANUAL_PAYMENT_INSTRUCTIONS.bankName}
                   </span>
                 </div>
-                <div className="flex justify-between gap-2">
-                  <span className="text-slate-500">Titular</span>
-                  <span className="font-medium text-[#0F172A]">
-                    {MANUAL_PAYMENT_INSTRUCTIONS.accountHolder}
-                  </span>
-                </div>
+                {MANUAL_PAYMENT_INSTRUCTIONS.accountHolder && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Titular</span>
+                    <span className="font-medium text-[#0F172A]">
+                      {MANUAL_PAYMENT_INSTRUCTIONS.accountHolder}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-500">IBAN</span>
                   <span className="font-mono font-medium text-[#0F172A]">

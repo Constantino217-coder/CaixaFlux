@@ -81,11 +81,11 @@ export const SUBSCRIPTION_PLANS: Record<PlanCode, PlanDefinition> = {
 };
 
 export const MANUAL_PAYMENT_INSTRUCTIONS = {
-  bankName: 'Banco BFA / BAI (Angola)',
-  accountHolder: 'CaixaFlux Gestão Comercial, Lda',
-  iban: 'AO06 0006 0000 0000 0000 0000 0',
-  multicaixaExpress: '900 000 000',
-  entityCode: '00123 (exemplo — substitua pelos seus dados)',
+  bankName: 'Banco Millennium Atlântico',
+  accountHolder: '',
+  iban: '0055.0000.1062.6856.1018.3',
+  multicaixaExpress: '958278814',
+  entityCode: '',
 };
 
 export interface CompanyInfo {
