@@ -33,7 +33,6 @@ import {
   listStockMovements,
   removeCompanyMember,
   revokeCompanyInvite,
-  seedSampleDataForCompany,
   submitSubscriptionPayment,
   toggleFinancialEntryStatus,
   updateCompanySettings,
@@ -553,16 +552,6 @@ app.get('/api/reports', requireAuth, requireActiveSubscription, requireProPlan, 
   } catch (err) {
     console.error('/api/reports error:', err);
     res.status(500).json({ error: 'Erro ao gerar relatórios financeiros.' });
-  }
-});
-
-app.post('/api/seed', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
-  try {
-    const result = await seedSampleDataForCompany(req.profile!.companyId!, req.profile!.id);
-    res.json(result);
-  } catch (err) {
-    console.error('/api/seed error:', err);
-    res.status(500).json({ error: 'Erro ao carregar dados de exemplo.' });
   }
 });
 

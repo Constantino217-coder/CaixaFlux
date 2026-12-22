@@ -145,7 +145,6 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(false);
   const [loadingReport, setLoadingReport] = useState(false);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
-  const [seeding, setSeeding] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -399,20 +398,6 @@ export default function App() {
     });
     showToast(action === 'suspender' ? 'Assinatura suspensa.' : 'Assinatura reativada.');
     await Promise.all([loadAdminOverview(), loadProfileAndPayments()]);
-  };
-
-  const handleSeedSample = async () => {
-    setSeeding(true);
-    setGlobalError(null);
-    try {
-      const res = await readJson('/api/seed', { method: 'POST' });
-      showToast(res.message);
-      await refreshAfterMutation();
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : 'Erro ao carregar exemplo.');
-    } finally {
-      setSeeding(false);
-    }
   };
 
   const handleCurrencyChange = async (next: CurrencyCode) => {
@@ -876,8 +861,6 @@ export default function App() {
               loading={loadingData}
               currency={currency}
               onNavigate={setActiveTab}
-              onSeedSampleData={handleSeedSample}
-              seeding={seeding}
             />
           )}
 

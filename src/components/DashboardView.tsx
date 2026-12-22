@@ -3,7 +3,6 @@ import {
   ArrowDownRight,
   ArrowRight,
   ArrowUpRight,
-  Database,
   Plus,
 } from 'lucide-react';
 import {
@@ -27,8 +26,6 @@ interface DashboardViewProps {
   loading: boolean;
   currency: CurrencyCode;
   onNavigate: (tab: 'dashboard' | 'pos' | 'sales' | 'inventory' | 'financial' | 'reports' | 'team' | 'subscription' | 'admin') => void;
-  onSeedSampleData: () => Promise<void>;
-  seeding: boolean;
 }
 
 export function DashboardView({
@@ -36,8 +33,6 @@ export function DashboardView({
   loading,
   currency,
   onNavigate,
-  onSeedSampleData,
-  seeding,
 }: DashboardViewProps) {
   if (loading && !data) {
     return (
@@ -68,9 +63,8 @@ export function DashboardView({
           Bem-vindo ao CaixaFlux
         </h2>
         <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-          Seu banco de dados está pronto e vazio. Cadastre seu primeiro produto para começar a vender
-          ou carregue um conjunto realista de produtos, clientes, vendas e despesas para explorar
-          todos os gráficos e relatórios agora mesmo.
+          Seu banco de dados está pronto. Cadastre seu primeiro produto para começar a registar
+          vendas e acompanhar o estoque e os indicadores da sua empresa.
         </p>
         <div className="mt-8 flex flex-wrap items-center gap-3">
           <button
@@ -80,15 +74,6 @@ export function DashboardView({
           >
             <Plus className="w-4 h-4" strokeWidth={1.75} />
             <span>Cadastrar primeiro produto</span>
-          </button>
-          <button
-            type="button"
-            onClick={onSeedSampleData}
-            disabled={seeding}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#0F172A] bg-white border border-[#D0D5DD] hover:bg-slate-50 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Database className="w-4 h-4" strokeWidth={1.75} />
-            <span>{seeding ? 'Carregando...' : 'Carregar dados de exemplo'}</span>
           </button>
         </div>
       </div>
