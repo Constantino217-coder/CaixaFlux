@@ -1,0 +1,1427 @@
+import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { db } from './index.ts';
+import {
+  customers,
+  financialEntries,
+  products,
+  saleItems,
+  sales,
+  stockMovements,
+  users,
+} from './schema.ts';
+import type {
+  CurrencyCode,
+  DashboardSummary,
+  FinancialEntry,
+  FinancialStatus,
+  FinancialType,
+  MovementType,
+  PaymentMethod,
+  Product,
+  ReportData,
+  Sale,
+  SaleItem,
+  SaleStatus,
+  StockMovement,
+  UserProfile,
+} from '../shared/types.ts';
+import { PAYMENT_METHOD_SHORT } from '../shared/types.ts';
+
+function toNum(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toFixed2(n: number): string {
+  return (Number.isFinite(n) ? n : 0).toFixed(2);
+}
+
+function isoDateKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function shortDateLabel(isoDate: string): string {
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}`;
+}
+
+function mapProduct(row: typeof products.$inferSelect): Product {
+  return {
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    category: row.category,
+    unit: row.unit,
+    costPrice: toNum(row.costPrice),
+    salePrice: toNum(row.salePrice),
+    stockQuantity: row.stockQuantity,
+    minStock: row.minStock,
+    active: row.active,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function mapFinancialEntry(row: typeof financialEntries.$inferSelect): FinancialEntry {
+  return {
+    id: row.id,
+    saleId: row.saleId,
+    type: row.type as FinancialType,
+    category: row.category,
+    description: row.description,
+    amount: toNum(row.amount),
+    paymentMethod: row.paymentMethod,
+    status: row.status as FinancialStatus,
+    dueDate: row.dueDate,
+    paidDate: row.paidDate,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function wrapDbError(context: string, error: unknown): never {
+  console.error(`Database error [${context}]:`, error);
+  throw new Error('Não foi possível concluir a operação no banco de dados. Tente novamente.', {
+    cause: error,
+  });
+}
+
+export async function getOrCreateUser(
+  uid: string,
+  email: string,
+  displayName?: string | null,
+): Promise<UserProfile> {
+  try {
+    const result = await db
+      .insert(users)
+      .values({
+        uid,
+        email,
+        displayName: displayName ?? null,
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: {
+          email,
+          ...(displayName ? { displayName } : {}),
+        },
+      })
+      .returning();
+
+    const u = result[0];
+    return {
+      id: u.id,
+      uid: u.uid,
+      email: u.email,
+      displayName: u.displayName,
+      businessName: u.businessName,
+      currency: u.currency as CurrencyCode,
+    };
+  } catch (error) {
+    wrapDbError('getOrCreateUser', error);
+  }
+}
+
+export async function updateUserSettings(
+  userId: number,
+  payload: { businessName?: string; currency?: CurrencyCode },
+): Promise<UserProfile> {
+  try {
+    const updated = await db
+      .update(users)
+      .set({
+        ...(payload.businessName !== undefined ? { businessName: payload.businessName } : {}),
+        ...(payload.currency !== undefined ? { currency: payload.currency } : {}),
+      })
+      .where(eq(users.id, userId))
+      .returning();
+    const u = updated[0];
+    return {
+      id: u.id,
+      uid: u.uid,
+      email: u.email,
+      displayName: u.displayName,
+      businessName: u.businessName,
+      currency: u.currency as CurrencyCode,
+    };
+  } catch (error) {
+    wrapDbError('updateUserSettings', error);
+  }
+}
+
+// ==================== PRODUCTS ====================
+
+export async function listProducts(userId: number): Promise<Product[]> {
+  try {
+    const rows = await db
+      .select()
+      .from(products)
+      .where(eq(products.userId, userId))
+      .orderBy(desc(products.updatedAt));
+    return rows.map(mapProduct);
+  } catch (error) {
+    wrapDbError('listProducts', error);
+  }
+}
+
+export async function createProduct(
+  userId: number,
+  input: {
+    sku: string;
+    name: string;
+    category: string;
+    unit: string;
+    costPrice: number;
+    salePrice: number;
+    stockQuantity: number;
+    minStock: number;
+  },
+): Promise<Product> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(products)
+        .values({
+          userId,
+          sku: input.sku.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category.trim(),
+          unit: input.unit.trim() || 'un',
+          costPrice: toFixed2(input.costPrice),
+          salePrice: toFixed2(input.salePrice),
+          stockQuantity: Math.max(0, Math.floor(input.stockQuantity)),
+          minStock: Math.max(0, Math.floor(input.minStock)),
+          active: true,
+        })
+        .returning();
+
+      if (created.stockQuantity > 0) {
+        await tx.insert(stockMovements).values({
+          userId,
+          productId: created.id,
+          type: 'entrada',
+          quantityDelta: created.stockQuantity,
+          previousStock: 0,
+          newStock: created.stockQuantity,
+          reason: 'Estoque inicial no cadastro',
+          unitCost: created.costPrice,
+        });
+      }
+
+      return mapProduct(created);
+    });
+  } catch (error) {
+    wrapDbError('createProduct', error);
+  }
+}
+
+export async function updateProduct(
+  userId: number,
+  productId: number,
+  input: {
+    sku?: string;
+    name?: string;
+    category?: string;
+    unit?: string;
+    costPrice?: number;
+    salePrice?: number;
+    minStock?: number;
+    active?: boolean;
+  },
+): Promise<Product | null> {
+  try {
+    const [updated] = await db
+      .update(products)
+      .set({
+        ...(input.sku !== undefined ? { sku: input.sku.trim().toUpperCase() } : {}),
+        ...(input.name !== undefined ? { name: input.name.trim() } : {}),
+        ...(input.category !== undefined ? { category: input.category.trim() } : {}),
+        ...(input.unit !== undefined ? { unit: input.unit.trim() || 'un' } : {}),
+        ...(input.costPrice !== undefined ? { costPrice: toFixed2(input.costPrice) } : {}),
+        ...(input.salePrice !== undefined ? { salePrice: toFixed2(input.salePrice) } : {}),
+        ...(input.minStock !== undefined ? { minStock: Math.max(0, Math.floor(input.minStock)) } : {}),
+        ...(input.active !== undefined ? { active: input.active } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(products.id, productId), eq(products.userId, userId)))
+      .returning();
+
+    return updated ? mapProduct(updated) : null;
+  } catch (error) {
+    wrapDbError('updateProduct', error);
+  }
+}
+
+export async function deleteProduct(userId: number, productId: number): Promise<boolean> {
+  try {
+    const deleted = await db
+      .delete(products)
+      .where(and(eq(products.id, productId), eq(products.userId, userId)))
+      .returning({ id: products.id });
+    return deleted.length > 0;
+  } catch (error) {
+    wrapDbError('deleteProduct', error);
+  }
+}
+
+export async function adjustProductStock(
+  userId: number,
+  productId: number,
+  input: {
+    type: 'entrada' | 'saida' | 'ajuste';
+    quantity: number;
+    reason: string;
+    unitCost?: number;
+    recordExpense?: boolean;
+  },
+): Promise<Product | { error: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [prod] = await tx
+        .select()
+        .from(products)
+        .where(and(eq(products.id, productId), eq(products.userId, userId)));
+
+      if (!prod) {
+        return { error: 'Produto não encontrado.' };
+      }
+
+      const previousStock = prod.stockQuantity;
+      let newStock = previousStock;
+      let delta = 0;
+
+      if (input.type === 'entrada') {
+        const qty = Math.floor(Math.abs(input.quantity));
+        if (qty <= 0) return { error: 'A quantidade deve ser maior que zero.' };
+        newStock = previousStock + qty;
+        delta = qty;
+      } else if (input.type === 'saida') {
+        const qty = Math.floor(Math.abs(input.quantity));
+        if (qty <= 0) return { error: 'A quantidade deve ser maior que zero.' };
+        if (qty > previousStock) {
+          return { error: `Estoque insuficiente (disponível: ${previousStock} ${prod.unit}).` };
+        }
+        newStock = previousStock - qty;
+        delta = -qty;
+      } else {
+        const target = Math.floor(Math.max(0, input.quantity));
+        newStock = target;
+        delta = target - previousStock;
+      }
+
+      const effectiveCost =
+        input.unitCost !== undefined && input.unitCost >= 0
+          ? input.unitCost
+          : toNum(prod.costPrice);
+
+      const [updated] = await tx
+        .update(products)
+        .set({
+          stockQuantity: newStock,
+          ...(input.type === 'entrada' && input.unitCost !== undefined && input.unitCost >= 0
+            ? { costPrice: toFixed2(input.unitCost) }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(products.id, productId), eq(products.userId, userId)))
+        .returning();
+
+      await tx.insert(stockMovements).values({
+        userId,
+        productId,
+        type: input.type,
+        quantityDelta: delta,
+        previousStock,
+        newStock,
+        reason: input.reason.trim() || `Movimentação manual (${input.type})`,
+        unitCost: toFixed2(effectiveCost),
+      });
+
+      if (input.type === 'entrada' && input.recordExpense && delta > 0 && effectiveCost > 0) {
+        const today = isoDateKey(new Date());
+        await tx.insert(financialEntries).values({
+          userId,
+          type: 'despesa',
+          category: 'Fornecedores',
+          description: `Compra de estoque: ${delta} ${prod.unit} × ${prod.name}`,
+          amount: toFixed2(delta * effectiveCost),
+          paymentMethod: 'transferencia',
+          status: 'pago',
+          dueDate: today,
+          paidDate: today,
+        });
+      }
+
+      return mapProduct(updated);
+    });
+  } catch (error) {
+    wrapDbError('adjustProductStock', error);
+  }
+}
+
+export async function listStockMovements(userId: number, limitCount = 80): Promise<StockMovement[]> {
+  try {
+    const rows = await db
+      .select({
+        id: stockMovements.id,
+        productId: stockMovements.productId,
+        productName: products.name,
+        productSku: products.sku,
+        type: stockMovements.type,
+        quantityDelta: stockMovements.quantityDelta,
+        previousStock: stockMovements.previousStock,
+        newStock: stockMovements.newStock,
+        reason: stockMovements.reason,
+        unitCost: stockMovements.unitCost,
+        createdAt: stockMovements.createdAt,
+      })
+      .from(stockMovements)
+      .innerJoin(products, eq(stockMovements.productId, products.id))
+      .where(eq(stockMovements.userId, userId))
+      .orderBy(desc(stockMovements.createdAt))
+      .limit(limitCount);
+
+    return rows.map((r) => ({
+      id: r.id,
+      productId: r.productId,
+      productName: r.productName,
+      productSku: r.productSku,
+      type: r.type as MovementType,
+      quantityDelta: r.quantityDelta,
+      previousStock: r.previousStock,
+      newStock: r.newStock,
+      reason: r.reason,
+      unitCost: r.unitCost !== null ? toNum(r.unitCost) : null,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  } catch (error) {
+    wrapDbError('listStockMovements', error);
+  }
+}
+
+// ==================== CUSTOMERS ====================
+
+export async function listCustomers(userId: number) {
+  try {
+    const rows = await db
+      .select()
+      .from(customers)
+      .where(eq(customers.userId, userId))
+      .orderBy(customers.name);
+    return rows.map((c) => ({
+      id: c.id,
+      name: c.name,
+      phone: c.phone,
+      email: c.email,
+      document: c.document,
+      createdAt: c.createdAt.toISOString(),
+    }));
+  } catch (error) {
+    wrapDbError('listCustomers', error);
+  }
+}
+
+export async function createCustomer(
+  userId: number,
+  input: { name: string; phone?: string; email?: string; document?: string },
+) {
+  try {
+    const [created] = await db
+      .insert(customers)
+      .values({
+        userId,
+        name: input.name.trim(),
+        phone: input.phone?.trim() || null,
+        email: input.email?.trim() || null,
+        document: input.document?.trim() || null,
+      })
+      .returning();
+    return {
+      id: created.id,
+      name: created.name,
+      phone: created.phone,
+      email: created.email,
+      document: created.document,
+      createdAt: created.createdAt.toISOString(),
+    };
+  } catch (error) {
+    wrapDbError('createCustomer', error);
+  }
+}
+
+export async function deleteCustomer(userId: number, customerId: number): Promise<boolean> {
+  try {
+    const deleted = await db
+      .delete(customers)
+      .where(and(eq(customers.id, customerId), eq(customers.userId, userId)))
+      .returning({ id: customers.id });
+    return deleted.length > 0;
+  } catch (error) {
+    wrapDbError('deleteCustomer', error);
+  }
+}
+
+// ==================== SALES ====================
+
+async function attachSaleItems(
+  saleRows: Array<typeof sales.$inferSelect>,
+): Promise<Sale[]> {
+  if (saleRows.length === 0) return [];
+  const saleIds = saleRows.map((s) => s.id);
+  const allItems = await db
+    .select()
+    .from(saleItems)
+    .where(inArray(saleItems.saleId, saleIds));
+
+  const itemsBySale = new Map<number, SaleItem[]>();
+  for (const item of allItems) {
+    const list = itemsBySale.get(item.saleId) ?? [];
+    list.push({
+      id: item.id,
+      productId: item.productId,
+      productName: item.productName,
+      productSku: item.productSku,
+      quantity: item.quantity,
+      unitPrice: toNum(item.unitPrice),
+      unitCost: toNum(item.unitCost),
+      lineTotal: toNum(item.lineTotal),
+    });
+    itemsBySale.set(item.saleId, list);
+  }
+
+  return saleRows.map((s) => ({
+    id: s.id,
+    saleNumber: s.saleNumber,
+    customerId: s.customerId,
+    customerName: s.customerName,
+    paymentMethod: s.paymentMethod as PaymentMethod,
+    status: s.status as SaleStatus,
+    subtotal: toNum(s.subtotal),
+    discount: toNum(s.discount),
+    total: toNum(s.total),
+    totalCost: toNum(s.totalCost),
+    notes: s.notes,
+    saleDate: s.saleDate.toISOString(),
+    items: itemsBySale.get(s.id) ?? [],
+  }));
+}
+
+export async function listSales(userId: number, limitCount = 150): Promise<Sale[]> {
+  try {
+    const rows = await db
+      .select()
+      .from(sales)
+      .where(eq(sales.userId, userId))
+      .orderBy(desc(sales.saleDate), desc(sales.id))
+      .limit(limitCount);
+    return await attachSaleItems(rows);
+  } catch (error) {
+    wrapDbError('listSales', error);
+  }
+}
+
+export async function createSale(
+  userId: number,
+  input: {
+    customerId?: number | null;
+    customerName?: string;
+    paymentMethod: PaymentMethod;
+    discount: number;
+    notes?: string;
+    items: Array<{ productId: number; quantity: number; unitPrice?: number }>;
+  },
+): Promise<Sale | { error: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      if (input.items.length === 0) {
+        return { error: 'Adicione pelo menos um produto à venda.' };
+      }
+
+      // Combine duplicate product lines defensively
+      const merged = new Map<number, { quantity: number; unitPrice?: number }>();
+      for (const item of input.items) {
+        const qty = Math.floor(item.quantity);
+        if (qty <= 0) return { error: 'A quantidade de cada item deve ser maior que zero.' };
+        const existing = merged.get(item.productId);
+        if (existing) {
+          existing.quantity += qty;
+        } else {
+          merged.set(item.productId, { quantity: qty, unitPrice: item.unitPrice });
+        }
+      }
+
+      const productIds = Array.from(merged.keys());
+      const dbProducts = await tx
+        .select()
+        .from(products)
+        .where(and(eq(products.userId, userId), inArray(products.id, productIds)));
+
+      const productMap = new Map(dbProducts.map((p) => [p.id, p]));
+
+      let subtotal = 0;
+      let totalCost = 0;
+      const preparedItems: Array<{
+        product: typeof products.$inferSelect;
+        quantity: number;
+        unitPrice: number;
+        unitCost: number;
+        lineTotal: number;
+      }> = [];
+
+      for (const [productId, reqItem] of merged.entries()) {
+        const prod = productMap.get(productId);
+        if (!prod) {
+          return { error: 'Um dos produtos selecionados não existe mais.' };
+        }
+        if (prod.stockQuantity < reqItem.quantity) {
+          return {
+            error: `Estoque insuficiente para "${prod.name}". Disponível: ${prod.stockQuantity} ${prod.unit}.`,
+          };
+        }
+        const unitPrice =
+          reqItem.unitPrice !== undefined && reqItem.unitPrice >= 0
+            ? reqItem.unitPrice
+            : toNum(prod.salePrice);
+        const unitCost = toNum(prod.costPrice);
+        const lineTotal = unitPrice * reqItem.quantity;
+
+        subtotal += lineTotal;
+        totalCost += unitCost * reqItem.quantity;
+        preparedItems.push({
+          product: prod,
+          quantity: reqItem.quantity,
+          unitPrice,
+          unitCost,
+          lineTotal,
+        });
+      }
+
+      const discount = Math.min(Math.max(0, input.discount || 0), subtotal);
+      const total = Math.max(0, subtotal - discount);
+
+      let customerId: number | null = null;
+      let customerName = input.customerName?.trim() || 'Cliente Balcão';
+
+      if (input.customerId) {
+        const [cust] = await tx
+          .select()
+          .from(customers)
+          .where(and(eq(customers.id, input.customerId), eq(customers.userId, userId)));
+        if (cust) {
+          customerId = cust.id;
+          customerName = cust.name;
+        }
+      }
+
+      // Compute next sale number for this user
+      const countResult = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(sales)
+        .where(eq(sales.userId, userId));
+      const nextSeq = (countResult[0]?.count ?? 0) + 1;
+      const saleNumber = `VD-${String(nextSeq).padStart(4, '0')}`;
+      const now = new Date();
+
+      const [createdSale] = await tx
+        .insert(sales)
+        .values({
+          userId,
+          saleNumber,
+          customerId,
+          customerName,
+          paymentMethod: input.paymentMethod,
+          status: 'concluida',
+          subtotal: toFixed2(subtotal),
+          discount: toFixed2(discount),
+          total: toFixed2(total),
+          totalCost: toFixed2(totalCost),
+          notes: input.notes?.trim() || null,
+          saleDate: now,
+        })
+        .returning();
+
+      const insertedItems: SaleItem[] = [];
+      for (const prep of preparedItems) {
+        const [si] = await tx
+          .insert(saleItems)
+          .values({
+            saleId: createdSale.id,
+            productId: prep.product.id,
+            productName: prep.product.name,
+            productSku: prep.product.sku,
+            quantity: prep.quantity,
+            unitPrice: toFixed2(prep.unitPrice),
+            unitCost: toFixed2(prep.unitCost),
+            lineTotal: toFixed2(prep.lineTotal),
+          })
+          .returning();
+
+        insertedItems.push({
+          id: si.id,
+          productId: si.productId,
+          productName: si.productName,
+          productSku: si.productSku,
+          quantity: si.quantity,
+          unitPrice: toNum(si.unitPrice),
+          unitCost: toNum(si.unitCost),
+          lineTotal: toNum(si.lineTotal),
+        });
+
+        const newStock = prep.product.stockQuantity - prep.quantity;
+        await tx
+          .update(products)
+          .set({ stockQuantity: newStock, updatedAt: now })
+          .where(and(eq(products.id, prep.product.id), eq(products.userId, userId)));
+
+        await tx.insert(stockMovements).values({
+          userId,
+          productId: prep.product.id,
+          type: 'venda',
+          quantityDelta: -prep.quantity,
+          previousStock: prep.product.stockQuantity,
+          newStock,
+          reason: `Venda ${saleNumber}`,
+          unitCost: toFixed2(prep.unitCost),
+        });
+      }
+
+      // Register revenue automatically in financial ledger
+      const todayStr = isoDateKey(now);
+      await tx.insert(financialEntries).values({
+        userId,
+        saleId: createdSale.id,
+        type: 'receita',
+        category: 'Vendas',
+        description: `Venda ${saleNumber} — ${customerName}`,
+        amount: toFixed2(total),
+        paymentMethod: input.paymentMethod,
+        status: 'pago',
+        dueDate: todayStr,
+        paidDate: todayStr,
+      });
+
+      return {
+        id: createdSale.id,
+        saleNumber: createdSale.saleNumber,
+        customerId: createdSale.customerId,
+        customerName: createdSale.customerName,
+        paymentMethod: createdSale.paymentMethod as PaymentMethod,
+        status: createdSale.status as SaleStatus,
+        subtotal: toNum(createdSale.subtotal),
+        discount: toNum(createdSale.discount),
+        total: toNum(createdSale.total),
+        totalCost: toNum(createdSale.totalCost),
+        notes: createdSale.notes,
+        saleDate: createdSale.saleDate.toISOString(),
+        items: insertedItems,
+      };
+    });
+  } catch (error) {
+    wrapDbError('createSale', error);
+  }
+}
+
+export async function cancelSale(userId: number, saleId: number): Promise<Sale | { error: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [existingSale] = await tx
+        .select()
+        .from(sales)
+        .where(and(eq(sales.id, saleId), eq(sales.userId, userId)));
+
+      if (!existingSale) return { error: 'Venda não encontrada.' };
+      if (existingSale.status === 'cancelada') return { error: 'Esta venda já está cancelada.' };
+
+      const [updatedSale] = await tx
+        .update(sales)
+        .set({ status: 'cancelada' })
+        .where(and(eq(sales.id, saleId), eq(sales.userId, userId)))
+        .returning();
+
+      const items = await tx
+        .select()
+        .from(saleItems)
+        .where(eq(saleItems.saleId, saleId));
+
+      for (const item of items) {
+        if (!item.productId) continue;
+        const [prod] = await tx
+          .select()
+          .from(products)
+          .where(and(eq(products.id, item.productId), eq(products.userId, userId)));
+        if (!prod) continue;
+        const newStock = prod.stockQuantity + item.quantity;
+        await tx
+          .update(products)
+          .set({ stockQuantity: newStock, updatedAt: new Date() })
+          .where(and(eq(products.id, prod.id), eq(products.userId, userId)));
+        await tx.insert(stockMovements).values({
+          userId,
+          productId: prod.id,
+          type: 'estorno',
+          quantityDelta: item.quantity,
+          previousStock: prod.stockQuantity,
+          newStock,
+          reason: `Cancelamento da venda ${existingSale.saleNumber}`,
+          unitCost: item.unitCost,
+        });
+      }
+
+      // Remove linked automatic revenue entry from financial ledger
+      await tx
+        .delete(financialEntries)
+        .where(and(eq(financialEntries.saleId, saleId), eq(financialEntries.userId, userId)));
+
+      return {
+        id: updatedSale.id,
+        saleNumber: updatedSale.saleNumber,
+        customerId: updatedSale.customerId,
+        customerName: updatedSale.customerName,
+        paymentMethod: updatedSale.paymentMethod as PaymentMethod,
+        status: updatedSale.status as SaleStatus,
+        subtotal: toNum(updatedSale.subtotal),
+        discount: toNum(updatedSale.discount),
+        total: toNum(updatedSale.total),
+        totalCost: toNum(updatedSale.totalCost),
+        notes: updatedSale.notes,
+        saleDate: updatedSale.saleDate.toISOString(),
+        items: items.map((si) => ({
+          id: si.id,
+          productId: si.productId,
+          productName: si.productName,
+          productSku: si.productSku,
+          quantity: si.quantity,
+          unitPrice: toNum(si.unitPrice),
+          unitCost: toNum(si.unitCost),
+          lineTotal: toNum(si.lineTotal),
+        })),
+      };
+    });
+  } catch (error) {
+    wrapDbError('cancelSale', error);
+  }
+}
+
+// ==================== FINANCIAL ENTRIES ====================
+
+export async function listFinancialEntries(userId: number, limitCount = 200): Promise<FinancialEntry[]> {
+  try {
+    const rows = await db
+      .select()
+      .from(financialEntries)
+      .where(eq(financialEntries.userId, userId))
+      .orderBy(desc(financialEntries.dueDate), desc(financialEntries.id))
+      .limit(limitCount);
+    return rows.map(mapFinancialEntry);
+  } catch (error) {
+    wrapDbError('listFinancialEntries', error);
+  }
+}
+
+export async function createFinancialEntry(
+  userId: number,
+  input: {
+    type: FinancialType;
+    category: string;
+    description: string;
+    amount: number;
+    paymentMethod?: string | null;
+    status: FinancialStatus;
+    dueDate: string;
+    paidDate?: string | null;
+  },
+): Promise<FinancialEntry> {
+  try {
+    const [created] = await db
+      .insert(financialEntries)
+      .values({
+        userId,
+        type: input.type,
+        category: input.category.trim(),
+        description: input.description.trim(),
+        amount: toFixed2(input.amount),
+        paymentMethod: input.paymentMethod ?? null,
+        status: input.status,
+        dueDate: input.dueDate,
+        paidDate: input.status === 'pago' ? input.paidDate || input.dueDate : null,
+      })
+      .returning();
+    return mapFinancialEntry(created);
+  } catch (error) {
+    wrapDbError('createFinancialEntry', error);
+  }
+}
+
+export async function toggleFinancialEntryStatus(
+  userId: number,
+  entryId: number,
+  status: FinancialStatus,
+): Promise<FinancialEntry | null> {
+  try {
+    const today = isoDateKey(new Date());
+    const [updated] = await db
+      .update(financialEntries)
+      .set({
+        status,
+        paidDate: status === 'pago' ? today : null,
+      })
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)))
+      .returning();
+    return updated ? mapFinancialEntry(updated) : null;
+  } catch (error) {
+    wrapDbError('toggleFinancialEntryStatus', error);
+  }
+}
+
+export async function deleteFinancialEntry(
+  userId: number,
+  entryId: number,
+): Promise<boolean | { error: string }> {
+  try {
+    const [row] = await db
+      .select()
+      .from(financialEntries)
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)));
+    if (!row) return false;
+    if (row.saleId) {
+      return {
+        error: 'Este lançamento está vinculado a uma venda. Cancele a venda na aba Vendas para estorná-lo.',
+      };
+    }
+    await db
+      .delete(financialEntries)
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)));
+    return true;
+  } catch (error) {
+    wrapDbError('deleteFinancialEntry', error);
+  }
+}
+
+// ==================== DASHBOARD & REPORTS ====================
+
+export async function getDashboardSummary(userId: number): Promise<DashboardSummary> {
+  try {
+    const now = new Date();
+    const start30 = new Date(now);
+    start30.setDate(start30.getDate() - 29);
+    start30.setHours(0, 0, 0, 0);
+
+    const start60 = new Date(now);
+    start60.setDate(start60.getDate() - 59);
+    start60.setHours(0, 0, 0, 0);
+
+    const start30Str = isoDateKey(start30);
+
+    const [allProducts, recentSalesRows, sales60Rows, allEntries] = await Promise.all([
+      db.select().from(products).where(eq(products.userId, userId)),
+      db
+        .select()
+        .from(sales)
+        .where(eq(sales.userId, userId))
+        .orderBy(desc(sales.saleDate), desc(sales.id))
+        .limit(8),
+      db
+        .select()
+        .from(sales)
+        .where(and(eq(sales.userId, userId), gte(sales.saleDate, start60))),
+      db.select().from(financialEntries).where(eq(financialEntries.userId, userId)),
+    ]);
+
+    const mappedProducts = allProducts.map(mapProduct);
+    const lowStockProducts = mappedProducts
+      .filter((p) => p.active && p.stockQuantity <= p.minStock)
+      .sort((a, b) => a.stockQuantity - b.stockQuantity);
+    const outOfStockCount = mappedProducts.filter((p) => p.active && p.stockQuantity === 0).length;
+    const inventoryValueCost = mappedProducts.reduce(
+      (sum, p) => sum + p.stockQuantity * p.costPrice,
+      0,
+    );
+    const inventoryValueRetail = mappedProducts.reduce(
+      (sum, p) => sum + p.stockQuantity * p.salePrice,
+      0,
+    );
+
+    const currentSales = sales60Rows.filter(
+      (s) => s.status === 'concluida' && s.saleDate >= start30,
+    );
+    const previousSales = sales60Rows.filter(
+      (s) => s.status === 'concluida' && s.saleDate < start30,
+    );
+
+    const salesRevenue = currentSales.reduce((sum, s) => sum + toNum(s.total), 0);
+    const salesCost = currentSales.reduce((sum, s) => sum + toNum(s.totalCost), 0);
+    const previousRevenue = previousSales.reduce((sum, s) => sum + toNum(s.total), 0);
+
+    const paidExpenses30 = allEntries
+      .filter((e) => e.type === 'despesa' && e.status === 'pago' && e.dueDate >= start30Str)
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const extraRevenues30 = allEntries
+      .filter(
+        (e) =>
+          e.type === 'receita' &&
+          !e.saleId &&
+          e.status === 'pago' &&
+          e.dueDate >= start30Str,
+      )
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const pendingPayables = allEntries
+      .filter((e) => e.type === 'despesa' && e.status === 'pendente')
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const pendingReceivables = allEntries
+      .filter((e) => e.type === 'receita' && e.status === 'pendente')
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const totalRevenue = salesRevenue + extraRevenues30;
+    const grossProfit = salesRevenue - salesCost;
+    const netProfit = grossProfit + extraRevenues30 - paidExpenses30;
+    const netMarginPct = totalRevenue > 0 ? (netProfit / totalRevenue) * 100 : 0;
+    const salesCount = currentSales.length;
+    const averageTicket = salesCount > 0 ? salesRevenue / salesCount : 0;
+
+    // Build 30-day series
+    const dayMap = new Map<string, { receita: number; despesa: number; cmv: number }>();
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(now);
+      d.setDate(d.getDate() - i);
+      dayMap.set(isoDateKey(d), { receita: 0, despesa: 0, cmv: 0 });
+    }
+
+    for (const s of currentSales) {
+      const key = isoDateKey(s.saleDate);
+      const bucket = dayMap.get(key);
+      if (bucket) {
+        bucket.receita += toNum(s.total);
+        bucket.cmv += toNum(s.totalCost);
+      }
+    }
+
+    for (const e of allEntries) {
+      if (e.status !== 'pago' || e.dueDate < start30Str) continue;
+      const bucket = dayMap.get(e.dueDate);
+      if (!bucket) continue;
+      if (e.type === 'despesa') {
+        bucket.despesa += toNum(e.amount);
+      } else if (!e.saleId) {
+        bucket.receita += toNum(e.amount);
+      }
+    }
+
+    const cashflowSeries = Array.from(dayMap.entries()).map(([date, vals]) => ({
+      date,
+      label: shortDateLabel(date),
+      receita: Number(vals.receita.toFixed(2)),
+      despesa: Number(vals.despesa.toFixed(2)),
+      lucro: Number((vals.receita - vals.cmv - vals.despesa).toFixed(2)),
+    }));
+
+    const recentSales = await attachSaleItems(recentSalesRows);
+
+    return {
+      totalRevenue,
+      previousRevenue,
+      totalExpenses: paidExpenses30,
+      grossProfit,
+      netProfit,
+      netMarginPct,
+      salesCount,
+      averageTicket,
+      inventoryValueCost,
+      inventoryValueRetail,
+      totalProducts: mappedProducts.filter((p) => p.active).length,
+      lowStockProducts: lowStockProducts.slice(0, 6),
+      outOfStockCount,
+      pendingPayables,
+      pendingReceivables,
+      cashflowSeries,
+      recentSales,
+    };
+  } catch (error) {
+    wrapDbError('getDashboardSummary', error);
+  }
+}
+
+export async function getReportData(userId: number, periodDays: number): Promise<ReportData> {
+  try {
+    const safeDays = Math.min(Math.max(7, Math.floor(periodDays || 30)), 365);
+    const now = new Date();
+    const start = new Date(now);
+    start.setDate(start.getDate() - (safeDays - 1));
+    start.setHours(0, 0, 0, 0);
+    const startStr = isoDateKey(start);
+
+    const [periodSalesRows, periodEntries, allProducts] = await Promise.all([
+      db
+        .select()
+        .from(sales)
+        .where(and(eq(sales.userId, userId), gte(sales.saleDate, start))),
+      db
+        .select()
+        .from(financialEntries)
+        .where(and(eq(financialEntries.userId, userId), gte(financialEntries.dueDate, startStr))),
+      db.select().from(products).where(eq(products.userId, userId)),
+    ]);
+
+    const productCategoryById = new Map<number, string>(
+      allProducts.map((p) => [p.id, p.category]),
+    );
+
+    const completedSales = periodSalesRows.filter((s) => s.status === 'concluida');
+    const cancelledCount = periodSalesRows.filter((s) => s.status === 'cancelada').length;
+
+    const grossRevenue = completedSales.reduce((sum, s) => sum + toNum(s.subtotal), 0);
+    const discounts = completedSales.reduce((sum, s) => sum + toNum(s.discount), 0);
+    const netRevenue = completedSales.reduce((sum, s) => sum + toNum(s.total), 0);
+    const costOfGoodsSold = completedSales.reduce((sum, s) => sum + toNum(s.totalCost), 0);
+    const grossProfit = netRevenue - costOfGoodsSold;
+
+    const operatingExpenses = periodEntries
+      .filter((e) => e.type === 'despesa' && e.status === 'pago')
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const extraRevenues = periodEntries
+      .filter((e) => e.type === 'receita' && !e.saleId && e.status === 'pago')
+      .reduce((sum, e) => sum + toNum(e.amount), 0);
+
+    const netProfit = grossProfit + extraRevenues - operatingExpenses;
+    const totalInflow = netRevenue + extraRevenues;
+    const grossMarginPct = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0;
+    const netMarginPct = totalInflow > 0 ? (netProfit / totalInflow) * 100 : 0;
+    const salesCount = completedSales.length;
+    const averageTicket = salesCount > 0 ? netRevenue / salesCount : 0;
+
+    // Fetch items for completed sales
+    const completedIds = completedSales.map((s) => s.id);
+    const items =
+      completedIds.length > 0
+        ? await db.select().from(saleItems).where(inArray(saleItems.saleId, completedIds))
+        : [];
+
+    // Top products
+    const productStats = new Map<
+      string,
+      { productName: string; productSku: string; quantitySold: number; revenue: number; cost: number }
+    >();
+    const categoryStats = new Map<string, { revenue: number; quantity: number }>();
+
+    for (const item of items) {
+      const key = `${item.productSku}::${item.productName}`;
+      const existing = productStats.get(key) ?? {
+        productName: item.productName,
+        productSku: item.productSku,
+        quantitySold: 0,
+        revenue: 0,
+        cost: 0,
+      };
+      const lineRev = toNum(item.lineTotal);
+      const lineCost = toNum(item.unitCost) * item.quantity;
+      existing.quantitySold += item.quantity;
+      existing.revenue += lineRev;
+      existing.cost += lineCost;
+      productStats.set(key, existing);
+
+      const cat = (item.productId && productCategoryById.get(item.productId)) || 'Outros';
+      const catEntry = categoryStats.get(cat) ?? { revenue: 0, quantity: 0 };
+      catEntry.revenue += lineRev;
+      catEntry.quantity += item.quantity;
+      categoryStats.set(cat, catEntry);
+    }
+
+    const topProducts = Array.from(productStats.values())
+      .map((p) => ({
+        ...p,
+        profit: Number((p.revenue - p.cost).toFixed(2)),
+        revenue: Number(p.revenue.toFixed(2)),
+        cost: Number(p.cost.toFixed(2)),
+      }))
+      .sort((a, b) => b.revenue - a.revenue)
+      .slice(0, 12);
+
+    const byProductCategory = Array.from(categoryStats.entries())
+      .map(([category, vals]) => ({
+        category,
+        revenue: Number(vals.revenue.toFixed(2)),
+        quantity: vals.quantity,
+      }))
+      .sort((a, b) => b.revenue - a.revenue);
+
+    // By payment method
+    const payMap = new Map<PaymentMethod, { count: number; total: number }>();
+    for (const s of completedSales) {
+      const m = s.paymentMethod as PaymentMethod;
+      const cur = payMap.get(m) ?? { count: 0, total: 0 };
+      cur.count += 1;
+      cur.total += toNum(s.total);
+      payMap.set(m, cur);
+    }
+    const byPaymentMethod = Array.from(payMap.entries())
+      .map(([method, vals]) => ({
+        method,
+        label: PAYMENT_METHOD_SHORT[method] ?? method,
+        count: vals.count,
+        total: Number(vals.total.toFixed(2)),
+      }))
+      .sort((a, b) => b.total - a.total);
+
+    // By expense category
+    const expMap = new Map<string, number>();
+    for (const e of periodEntries) {
+      if (e.type !== 'despesa' || e.status !== 'pago') continue;
+      expMap.set(e.category, (expMap.get(e.category) ?? 0) + toNum(e.amount));
+    }
+    const byExpenseCategory = Array.from(expMap.entries())
+      .map(([category, total]) => ({ category, total: Number(total.toFixed(2)) }))
+      .sort((a, b) => b.total - a.total);
+
+    // Series by day (or week buckets if > 90 days)
+    const seriesMap = new Map<string, { receita: number; cmv: number; despesas: number }>();
+    if (safeDays <= 90) {
+      for (let i = safeDays - 1; i >= 0; i--) {
+        const d = new Date(now);
+        d.setDate(d.getDate() - i);
+        seriesMap.set(isoDateKey(d), { receita: 0, cmv: 0, despesas: 0 });
+      }
+      for (const s of completedSales) {
+        const key = isoDateKey(s.saleDate);
+        const b = seriesMap.get(key);
+        if (b) {
+          b.receita += toNum(s.total);
+          b.cmv += toNum(s.totalCost);
+        }
+      }
+      for (const e of periodEntries) {
+        if (e.status !== 'pago') continue;
+        const b = seriesMap.get(e.dueDate);
+        if (!b) continue;
+        if (e.type === 'despesa') b.despesas += toNum(e.amount);
+        else if (!e.saleId) b.receita += toNum(e.amount);
+      }
+    } else {
+      // Group by YYYY-MM
+      for (const s of completedSales) {
+        const key = isoDateKey(s.saleDate).slice(0, 7);
+        const b = seriesMap.get(key) ?? { receita: 0, cmv: 0, despesas: 0 };
+        b.receita += toNum(s.total);
+        b.cmv += toNum(s.totalCost);
+        seriesMap.set(key, b);
+      }
+      for (const e of periodEntries) {
+        if (e.status !== 'pago') continue;
+        const key = e.dueDate.slice(0, 7);
+        const b = seriesMap.get(key) ?? { receita: 0, cmv: 0, despesas: 0 };
+        if (e.type === 'despesa') b.despesas += toNum(e.amount);
+        else if (!e.saleId) b.receita += toNum(e.amount);
+        seriesMap.set(key, b);
+      }
+    }
+
+    const seriesByDay = Array.from(seriesMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, vals]) => ({
+        date,
+        label: date.length === 7 ? `${date.slice(5, 7)}/${date.slice(0, 4)}` : shortDateLabel(date),
+        receita: Number(vals.receita.toFixed(2)),
+        cmv: Number(vals.cmv.toFixed(2)),
+        despesas: Number(vals.despesas.toFixed(2)),
+        lucro: Number((vals.receita - vals.cmv - vals.despesas).toFixed(2)),
+      }));
+
+    return {
+      periodDays: safeDays,
+      grossRevenue,
+      discounts,
+      netRevenue,
+      costOfGoodsSold,
+      grossProfit,
+      operatingExpenses,
+      extraRevenues,
+      netProfit,
+      grossMarginPct,
+      netMarginPct,
+      salesCount,
+      cancelledCount,
+      averageTicket,
+      seriesByDay,
+      topProducts,
+      byPaymentMethod,
+      byExpenseCategory,
+      byProductCategory,
+    };
+  } catch (error) {
+    wrapDbError('getReportData', error);
+  }
+}
+
+// ==================== OPTIONAL DEMO SEED ====================
+
+export async function seedSampleDataForUser(userId: number): Promise<{ seeded: boolean; message: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      const existingProducts = await tx
+        .select({ id: products.id })
+        .from(products)
+        .where(eq(products.userId, userId))
+        .limit(1);
+
+      if (existingProducts.length > 0) {
+        return {
+          seeded: false,
+          message: 'Você já possui produtos cadastrados. Os dados existentes foram mantidos.',
+        };
+      }
+
+      const sampleProducts = [
+        { sku: 'TEC-101', name: 'Fone Bluetooth Studio Pro', category: 'Eletrônicos', unit: 'un', costPrice: '145.00', salePrice: '289.90', stockQuantity: 24, minStock: 6 },
+        { sku: 'INF-204', name: 'Teclado Mecânico Compacto', category: 'Informática', unit: 'un', costPrice: '185.00', salePrice: '369.00', stockQuantity: 12, minStock: 5 },
+        { sku: 'INF-209', name: 'Mouse Ergonômico Sem Fio', category: 'Informática', unit: 'un', costPrice: '72.00', salePrice: '149.90', stockQuantity: 31, minStock: 8 },
+        { sku: 'ACE-310', name: 'Suporte Alumínio para Notebook', category: 'Acessórios', unit: 'un', costPrice: '68.00', salePrice: '139.00', stockQuantity: 4, minStock: 6 },
+        { sku: 'ACE-315', name: 'Hub USB-C 7 em 1', category: 'Acessórios', unit: 'un', costPrice: '94.00', salePrice: '198.00', stockQuantity: 3, minStock: 5 },
+        { sku: 'CAS-402', name: 'Luminária LED de Mesa', category: 'Casa & Escritório', unit: 'un', costPrice: '58.00', salePrice: '129.90', stockQuantity: 18, minStock: 5 },
+        { sku: 'ACE-322', name: 'Mochila Executiva Impermeável', category: 'Acessórios', unit: 'un', costPrice: '120.00', salePrice: '259.00', stockQuantity: 0, minStock: 4 },
+        { sku: 'TEC-118', name: 'Webcam Full HD 1080p', category: 'Eletrônicos', unit: 'un', costPrice: '110.00', salePrice: '229.00', stockQuantity: 14, minStock: 4 },
+      ];
+
+      const insertedProducts = await tx
+        .insert(products)
+        .values(sampleProducts.map((p) => ({ ...p, userId, active: true })))
+        .returning();
+
+      for (const p of insertedProducts) {
+        if (p.stockQuantity > 0) {
+          await tx.insert(stockMovements).values({
+            userId,
+            productId: p.id,
+            type: 'entrada',
+            quantityDelta: p.stockQuantity,
+            previousStock: 0,
+            newStock: p.stockQuantity,
+            reason: 'Carga inicial de estoque',
+            unitCost: p.costPrice,
+          });
+        }
+      }
+
+      const sampleCustomers = await tx
+        .insert(customers)
+        .values([
+          { userId, name: 'Mariana Souza', phone: '(11) 98412-3301', email: 'mariana.souza@exemplo.com' },
+          { userId, name: 'Carlos Eduardo Lima', phone: '(21) 99124-8820', email: 'carlos.lima@exemplo.com' },
+          { userId, name: 'Estúdio Norte Ltda', phone: '(31) 3284-1190', email: 'compras@estudionorte.com' },
+          { userId, name: 'Beatriz Almeida', phone: '(41) 98755-4412', email: 'beatriz.a@exemplo.com' },
+        ])
+        .returning();
+
+      const now = new Date();
+      const salesPlans: Array<{
+        daysAgo: number;
+        customerIdx: number | null;
+        paymentMethod: PaymentMethod;
+        discount: number;
+        lines: Array<{ prodIdx: number; qty: number }>;
+      }> = [
+        { daysAgo: 24, customerIdx: 0, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 1 }] },
+        { daysAgo: 20, customerIdx: 2, paymentMethod: 'transferencia', discount: 50, lines: [{ prodIdx: 1, qty: 2 }, { prodIdx: 3, qty: 2 }] },
+        { daysAgo: 17, customerIdx: 1, paymentMethod: 'cartao_credito', discount: 0, lines: [{ prodIdx: 5, qty: 2 }, { prodIdx: 7, qty: 1 }] },
+        { daysAgo: 14, customerIdx: null, paymentMethod: 'dinheiro', discount: 10, lines: [{ prodIdx: 2, qty: 2 }] },
+        { daysAgo: 11, customerIdx: 3, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 0, qty: 1 }, { prodIdx: 4, qty: 2 }] },
+        { daysAgo: 8, customerIdx: 2, paymentMethod: 'cartao_credito', discount: 40, lines: [{ prodIdx: 1, qty: 1 }, { prodIdx: 7, qty: 2 }, { prodIdx: 3, qty: 1 }] },
+        { daysAgo: 5, customerIdx: 0, paymentMethod: 'cartao_debito', discount: 0, lines: [{ prodIdx: 5, qty: 3 }] },
+        { daysAgo: 3, customerIdx: 1, paymentMethod: 'pix', discount: 20, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 2 }] },
+        { daysAgo: 1, customerIdx: 3, paymentMethod: 'cartao_credito', discount: 0, lines: [{ prodIdx: 1, qty: 1 }, { prodIdx: 4, qty: 1 }] },
+        { daysAgo: 0, customerIdx: null, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 7, qty: 1 }, { prodIdx: 5, qty: 1 }] },
+      ];
+
+      let seq = 1;
+      for (const plan of salesPlans) {
+        const sDate = new Date(now);
+        sDate.setDate(sDate.getDate() - plan.daysAgo);
+        sDate.setHours(10 + (seq % 8), 15 + (seq * 7) % 40, 0, 0);
+
+        let subtotal = 0;
+        let totalCost = 0;
+        const linesData = plan.lines.map((l) => {
+          const p = insertedProducts[l.prodIdx];
+          const unitPrice = toNum(p.salePrice);
+          const unitCost = toNum(p.costPrice);
+          const lineTotal = unitPrice * l.qty;
+          subtotal += lineTotal;
+          totalCost += unitCost * l.qty;
+          return { p, qty: l.qty, unitPrice, unitCost, lineTotal };
+        });
+
+        const total = Math.max(0, subtotal - plan.discount);
+        const cust = plan.customerIdx !== null ? sampleCustomers[plan.customerIdx] : null;
+        const saleNumber = `VD-${String(seq).padStart(4, '0')}`;
+        seq += 1;
+
+        const [createdSale] = await tx
+          .insert(sales)
+          .values({
+            userId,
+            saleNumber,
+            customerId: cust?.id ?? null,
+            customerName: cust?.name ?? 'Cliente Balcão',
+            paymentMethod: plan.paymentMethod,
+            status: 'concluida',
+            subtotal: toFixed2(subtotal),
+            discount: toFixed2(plan.discount),
+            total: toFixed2(total),
+            totalCost: toFixed2(totalCost),
+            saleDate: sDate,
+          })
+          .returning();
+
+        for (const ld of linesData) {
+          await tx.insert(saleItems).values({
+            saleId: createdSale.id,
+            productId: ld.p.id,
+            productName: ld.p.name,
+            productSku: ld.p.sku,
+            quantity: ld.qty,
+            unitPrice: toFixed2(ld.unitPrice),
+            unitCost: toFixed2(ld.unitCost),
+            lineTotal: toFixed2(ld.lineTotal),
+          });
+        }
+
+        const dateStr = isoDateKey(sDate);
+        await tx.insert(financialEntries).values({
+          userId,
+          saleId: createdSale.id,
+          type: 'receita',
+          category: 'Vendas',
+          description: `Venda ${saleNumber} — ${createdSale.customerName}`,
+          amount: toFixed2(total),
+          paymentMethod: plan.paymentMethod,
+          status: 'pago',
+          dueDate: dateStr,
+          paidDate: dateStr,
+        });
+      }
+
+      const dAgo = (days: number) => {
+        const d = new Date(now);
+        d.setDate(d.getDate() - days);
+        return isoDateKey(d);
+      };
+
+      await tx.insert(financialEntries).values([
+        { userId, type: 'despesa', category: 'Aluguel', description: 'Aluguel da loja / escritório', amount: '1650.00', paymentMethod: 'transferencia', status: 'pago', dueDate: dAgo(18), paidDate: dAgo(18) },
+        { userId, type: 'despesa', category: 'Internet / Software', description: 'ERP, hospedagem e fibra óptica', amount: '249.90', paymentMethod: 'cartao_credito', status: 'pago', dueDate: dAgo(12), paidDate: dAgo(12) },
+        { userId, type: 'despesa', category: 'Marketing', description: 'Anúncios e campanhas digitais', amount: '480.00', paymentMethod: 'cartao_credito', status: 'pago', dueDate: dAgo(9), paidDate: dAgo(9) },
+        { userId, type: 'despesa', category: 'Energia / Água', description: 'Conta de energia elétrica', amount: '215.40', paymentMethod: 'pix', status: 'pago', dueDate: dAgo(6), paidDate: dAgo(6) },
+        { userId, type: 'despesa', category: 'Fornecedores', description: 'Reposição de lote de acessórios', amount: '890.00', paymentMethod: 'transferencia', status: 'pendente', dueDate: dAgo(-5), paidDate: null },
+        { userId, type: 'despesa', category: 'Impostos', description: 'Guia mensal de impostos (previsão)', amount: '340.00', paymentMethod: 'pix', status: 'pendente', dueDate: dAgo(-8), paidDate: null },
+      ]);
+
+      return { seeded: true, message: 'Dados de exemplo carregados com sucesso.' };
+    });
+  } catch (error) {
+    wrapDbError('seedSampleDataForUser', error);
+  }
+}
