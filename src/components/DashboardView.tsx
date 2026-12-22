@@ -26,7 +26,7 @@ interface DashboardViewProps {
   data: DashboardSummary | null;
   loading: boolean;
   currency: CurrencyCode;
-  onNavigate: (tab: 'dashboard' | 'pos' | 'sales' | 'inventory' | 'financial' | 'reports') => void;
+  onNavigate: (tab: 'dashboard' | 'pos' | 'sales' | 'inventory' | 'financial' | 'reports' | 'team' | 'subscription' | 'admin') => void;
   onSeedSampleData: () => Promise<void>;
   seeding: boolean;
 }

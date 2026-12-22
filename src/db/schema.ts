@@ -9,18 +9,93 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 
+export const companies = pgTable('companies', {
+  id: serial('id').primaryKey(),
+  name: text('name').notNull(),
+  nif: text('nif'),
+  phone: text('phone'),
+  email: text('email'),
+  currency: text('currency').notNull().default('AOA'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
   displayName: text('display_name'),
   businessName: text('business_name').notNull().default('Minha Empresa'),
-  currency: text('currency').notNull().default('BRL'),
+  currency: text('currency').notNull().default('AOA'),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'set null',
+  }),
+  role: text('role').notNull().default('owner'), // 'owner' | 'manager' | 'seller'
+  isPlatformAdmin: boolean('is_platform_admin').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const companyInvites = pgTable('company_invites', {
+  id: serial('id').primaryKey(),
+  companyId: integer('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  email: text('email').notNull(),
+  role: text('role').notNull().default('seller'), // 'manager' | 'seller'
+  status: text('status').notNull().default('pendente'), // 'pendente' | 'aceite' | 'revogado'
+  invitedByUserId: integer('invited_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const subscriptions = pgTable('subscriptions', {
+  id: serial('id').primaryKey(),
+  companyId: integer('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  planCode: text('plan_code').notNull(), // 'basico' | 'profissional'
+  status: text('status').notNull().default('pendente'), // 'pendente' | 'ativa' | 'expirada' | 'suspensa'
+  priceAmount: numeric('price_amount', { precision: 12, scale: 2 }).notNull(),
+  currency: text('currency').notNull().default('AOA'),
+  billingCycle: text('billing_cycle').notNull().default('mensal'),
+  startedAt: timestamp('started_at'),
+  expiresAt: timestamp('expires_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const subscriptionPayments = pgTable('subscription_payments', {
+  id: serial('id').primaryKey(),
+  companyId: integer('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  subscriptionId: integer('subscription_id')
+    .references(() => subscriptions.id, { onDelete: 'restrict' })
+    .notNull(),
+  submittedByUserId: integer('submitted_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  planCode: text('plan_code').notNull(), // 'basico' | 'profissional'
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  currency: text('currency').notNull().default('AOA'),
+  paymentMethod: text('payment_method').notNull(), // 'multicaixa' | 'transferencia'
+  referenceCode: text('reference_code').notNull(),
+  payerName: text('payer_name').notNull(),
+  notes: text('notes'),
+  status: text('status').notNull().default('pendente'), // 'pendente' | 'confirmado' | 'rejeitado'
+  reviewedByUserId: integer('reviewed_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  reviewedAt: timestamp('reviewed_at'),
+  rejectionReason: text('rejection_reason'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const products = pgTable('products', {
   id: serial('id').primaryKey(),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'cascade',
+  }),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
@@ -39,6 +114,9 @@ export const products = pgTable('products', {
 
 export const stockMovements = pgTable('stock_movements', {
   id: serial('id').primaryKey(),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'cascade',
+  }),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
@@ -56,6 +134,9 @@ export const stockMovements = pgTable('stock_movements', {
 
 export const customers = pgTable('customers', {
   id: serial('id').primaryKey(),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'cascade',
+  }),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
@@ -68,6 +149,9 @@ export const customers = pgTable('customers', {
 
 export const sales = pgTable('sales', {
   id: serial('id').primaryKey(),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'cascade',
+  }),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
@@ -76,7 +160,7 @@ export const sales = pgTable('sales', {
     onDelete: 'set null',
   }),
   customerName: text('customer_name').notNull().default('Cliente Balcão'),
-  paymentMethod: text('payment_method').notNull(), // 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro' | 'transferencia'
+  paymentMethod: text('payment_method').notNull(), // 'pix' | 'multicaixa' | 'cartao_credito' | 'cartao_debito' | 'dinheiro' | 'transferencia'
   status: text('status').notNull().default('concluida'), // 'concluida' | 'cancelada'
   subtotal: numeric('subtotal', { precision: 12, scale: 2 }).notNull(),
   discount: numeric('discount', { precision: 12, scale: 2 }).notNull().default('0.00'),
@@ -105,6 +189,9 @@ export const saleItems = pgTable('sale_items', {
 
 export const financialEntries = pgTable('financial_entries', {
   id: serial('id').primaryKey(),
+  companyId: integer('company_id').references(() => companies.id, {
+    onDelete: 'cascade',
+  }),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
@@ -122,7 +209,22 @@ export const financialEntries = pgTable('financial_entries', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-export const usersRelations = relations(users, ({ many }) => ({
+export const companiesRelations = relations(companies, ({ many }) => ({
+  members: many(users),
+  invites: many(companyInvites),
+  subscriptions: many(subscriptions),
+  subscriptionPayments: many(subscriptionPayments),
+  products: many(products),
+  customers: many(customers),
+  sales: many(sales),
+  financialEntries: many(financialEntries),
+}));
+
+export const usersRelations = relations(users, ({ one, many }) => ({
+  company: one(companies, {
+    fields: [users.companyId],
+    references: [companies.id],
+  }),
   products: many(products),
   stockMovements: many(stockMovements),
   customers: many(customers),
@@ -130,7 +232,30 @@ export const usersRelations = relations(users, ({ many }) => ({
   financialEntries: many(financialEntries),
 }));
 
+export const subscriptionsRelations = relations(subscriptions, ({ one, many }) => ({
+  company: one(companies, {
+    fields: [subscriptions.companyId],
+    references: [companies.id],
+  }),
+  payments: many(subscriptionPayments),
+}));
+
+export const subscriptionPaymentsRelations = relations(subscriptionPayments, ({ one }) => ({
+  company: one(companies, {
+    fields: [subscriptionPayments.companyId],
+    references: [companies.id],
+  }),
+  subscription: one(subscriptions, {
+    fields: [subscriptionPayments.subscriptionId],
+    references: [subscriptions.id],
+  }),
+}));
+
 export const productsRelations = relations(products, ({ one, many }) => ({
+  company: one(companies, {
+    fields: [products.companyId],
+    references: [companies.id],
+  }),
   owner: one(users, {
     fields: [products.userId],
     references: [users.id],
@@ -139,10 +264,6 @@ export const productsRelations = relations(products, ({ one, many }) => ({
 }));
 
 export const stockMovementsRelations = relations(stockMovements, ({ one }) => ({
-  owner: one(users, {
-    fields: [stockMovements.userId],
-    references: [users.id],
-  }),
   product: one(products, {
     fields: [stockMovements.productId],
     references: [products.id],
@@ -150,17 +271,17 @@ export const stockMovementsRelations = relations(stockMovements, ({ one }) => ({
 }));
 
 export const customersRelations = relations(customers, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [customers.userId],
-    references: [users.id],
+  company: one(companies, {
+    fields: [customers.companyId],
+    references: [companies.id],
   }),
   sales: many(sales),
 }));
 
 export const salesRelations = relations(sales, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [sales.userId],
-    references: [users.id],
+  company: one(companies, {
+    fields: [sales.companyId],
+    references: [companies.id],
   }),
   customer: one(customers, {
     fields: [sales.customerId],
@@ -182,9 +303,9 @@ export const saleItemsRelations = relations(saleItems, ({ one }) => ({
 }));
 
 export const financialEntriesRelations = relations(financialEntries, ({ one }) => ({
-  owner: one(users, {
-    fields: [financialEntries.userId],
-    references: [users.id],
+  company: one(companies, {
+    fields: [financialEntries.companyId],
+    references: [companies.id],
   }),
   sale: one(sales, {
     fields: [financialEntries.saleId],

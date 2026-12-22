@@ -1,15 +1,24 @@
-import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  companies,
+  companyInvites,
   customers,
   financialEntries,
   products,
   saleItems,
   sales,
   stockMovements,
+  subscriptionPayments,
+  subscriptions,
   users,
 } from './schema.ts';
 import type {
+  AdminOverview,
+  CompanyInfo,
+  CompanyInvite,
+  CompanyMember,
+  CompanyRole,
   CurrencyCode,
   DashboardSummary,
   FinancialEntry,
@@ -17,15 +26,23 @@ import type {
   FinancialType,
   MovementType,
   PaymentMethod,
+  PlanCode,
   Product,
   ReportData,
   Sale,
   SaleItem,
   SaleStatus,
   StockMovement,
+  SubscriptionInfo,
+  SubscriptionPayment,
+  SubscriptionPaymentMethod,
+  SubscriptionPaymentStatus,
+  SubscriptionStatus,
   UserProfile,
 } from '../shared/types.ts';
-import { PAYMENT_METHOD_SHORT } from '../shared/types.ts';
+import { PAYMENT_METHOD_SHORT, SUBSCRIPTION_PLANS } from '../shared/types.ts';
+
+const PLATFORM_ADMIN_EMAILS = ['machadoandy2007@gmail.com'];
 
 function toNum(v: unknown): number {
   const n = Number(v);
@@ -47,6 +64,71 @@ function shortDateLabel(isoDate: string): string {
   const parts = isoDate.split('-');
   if (parts.length !== 3) return isoDate;
   return `${parts[2]}/${parts[1]}`;
+}
+
+function mapCompany(row: typeof companies.$inferSelect): CompanyInfo {
+  return {
+    id: row.id,
+    name: row.name,
+    nif: row.nif,
+    phone: row.phone,
+    email: row.email,
+    currency: (row.currency as CurrencyCode) || 'AOA',
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function mapSubscription(row: typeof subscriptions.$inferSelect): SubscriptionInfo {
+  const now = Date.now();
+  const expiresMs = row.expiresAt ? row.expiresAt.getTime() : null;
+  const isCurrentlyActive =
+    row.status === 'ativa' && expiresMs !== null && expiresMs > now;
+  const effectiveStatus: SubscriptionStatus =
+    row.status === 'ativa' && expiresMs !== null && expiresMs <= now
+      ? 'expirada'
+      : (row.status as SubscriptionStatus);
+  const daysRemaining =
+    expiresMs !== null && expiresMs > now
+      ? Math.ceil((expiresMs - now) / (1000 * 60 * 60 * 24))
+      : 0;
+
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    planCode: row.planCode as PlanCode,
+    status: effectiveStatus,
+    priceAmount: toNum(row.priceAmount),
+    currency: (row.currency as CurrencyCode) || 'AOA',
+    billingCycle: row.billingCycle,
+    startedAt: row.startedAt ? row.startedAt.toISOString() : null,
+    expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    isCurrentlyActive,
+    daysRemaining: expiresMs !== null ? daysRemaining : null,
+  };
+}
+
+function mapSubscriptionPayment(
+  row: typeof subscriptionPayments.$inferSelect,
+  companyName?: string,
+): SubscriptionPayment {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    ...(companyName ? { companyName } : {}),
+    subscriptionId: row.subscriptionId,
+    planCode: row.planCode as PlanCode,
+    amount: toNum(row.amount),
+    currency: (row.currency as CurrencyCode) || 'AOA',
+    paymentMethod: row.paymentMethod as SubscriptionPaymentMethod,
+    referenceCode: row.referenceCode,
+    payerName: row.payerName,
+    notes: row.notes,
+    status: row.status as SubscriptionPaymentStatus,
+    reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+    rejectionReason: row.rejectionReason,
+    createdAt: row.createdAt.toISOString(),
+  };
 }
 
 function mapProduct(row: typeof products.$inferSelect): Product {
@@ -89,77 +171,834 @@ function wrapDbError(context: string, error: unknown): never {
   });
 }
 
+// ==================== USER, COMPANY & AUTH CONTEXT ====================
+
 export async function getOrCreateUser(
   uid: string,
   email: string,
   displayName?: string | null,
+  emailVerified = false,
 ): Promise<UserProfile> {
   try {
-    const result = await db
-      .insert(users)
-      .values({
-        uid,
-        email,
-        displayName: displayName ?? null,
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: {
-          email,
-          ...(displayName ? { displayName } : {}),
-        },
-      })
-      .returning();
+    const normalizedEmail = email.trim().toLowerCase();
+    const shouldBeAdmin = emailVerified && PLATFORM_ADMIN_EMAILS.includes(normalizedEmail);
 
-    const u = result[0];
+    const existingRows = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, uid))
+      .limit(1);
+
+    let u: typeof users.$inferSelect;
+    if (existingRows.length === 0) {
+      const inserted = await db
+        .insert(users)
+        .values({
+          uid,
+          email: normalizedEmail,
+          displayName: displayName ?? null,
+          currency: 'AOA',
+          role: 'owner',
+          isPlatformAdmin: shouldBeAdmin,
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            email: normalizedEmail,
+            ...(displayName ? { displayName } : {}),
+            ...(shouldBeAdmin ? { isPlatformAdmin: true } : {}),
+          },
+        })
+        .returning();
+      u = inserted[0];
+    } else {
+      const current = existingRows[0];
+      if (
+        current.email !== normalizedEmail ||
+        (displayName && current.displayName !== displayName) ||
+        (shouldBeAdmin && !current.isPlatformAdmin)
+      ) {
+        const updated = await db
+          .update(users)
+          .set({
+            email: normalizedEmail,
+            ...(displayName ? { displayName } : {}),
+            ...(shouldBeAdmin ? { isPlatformAdmin: true } : {}),
+          })
+          .where(eq(users.id, current.id))
+          .returning();
+        u = updated[0];
+      } else {
+        u = current;
+      }
+    }
+
+    let company: CompanyInfo | null = null;
+    let subscription: SubscriptionInfo | null = null;
+    let pendingPayment: SubscriptionPayment | null = null;
+
+    if (u.companyId) {
+      const [compRow] = await db
+        .select()
+        .from(companies)
+        .where(eq(companies.id, u.companyId))
+        .limit(1);
+      if (compRow) {
+        company = mapCompany(compRow);
+      }
+
+      const [subRow] = await db
+        .select()
+        .from(subscriptions)
+        .where(eq(subscriptions.companyId, u.companyId))
+        .orderBy(desc(subscriptions.createdAt), desc(subscriptions.id))
+        .limit(1);
+      if (subRow) {
+        subscription = mapSubscription(subRow);
+      }
+
+      const [payRow] = await db
+        .select()
+        .from(subscriptionPayments)
+        .where(
+          and(
+            eq(subscriptionPayments.companyId, u.companyId),
+            eq(subscriptionPayments.status, 'pendente'),
+          ),
+        )
+        .orderBy(desc(subscriptionPayments.createdAt))
+        .limit(1);
+      if (payRow) {
+        pendingPayment = mapSubscriptionPayment(payRow, company?.name);
+      }
+    }
+
+    // Check pending invites addressed to this user's email
+    const inviteRows = await db
+      .select({
+        id: companyInvites.id,
+        companyId: companyInvites.companyId,
+        companyName: companies.name,
+        email: companyInvites.email,
+        role: companyInvites.role,
+        status: companyInvites.status,
+        createdAt: companyInvites.createdAt,
+      })
+      .from(companyInvites)
+      .innerJoin(companies, eq(companyInvites.companyId, companies.id))
+      .where(
+        and(
+          eq(companyInvites.email, normalizedEmail),
+          eq(companyInvites.status, 'pendente'),
+        ),
+      );
+
+    const pendingInvitesForUser: CompanyInvite[] = inviteRows.map((i) => ({
+      id: i.id,
+      companyId: i.companyId,
+      companyName: i.companyName,
+      email: i.email,
+      role: i.role as 'manager' | 'seller',
+      status: i.status as 'pendente' | 'aceite' | 'revogado',
+      createdAt: i.createdAt.toISOString(),
+    }));
+
     return {
       id: u.id,
       uid: u.uid,
       email: u.email,
       displayName: u.displayName,
-      businessName: u.businessName,
-      currency: u.currency as CurrencyCode,
+      businessName: company?.name ?? u.businessName,
+      currency: company?.currency ?? ((u.currency as CurrencyCode) || 'AOA'),
+      companyId: u.companyId,
+      role: (u.role as CompanyRole) || 'owner',
+      isPlatformAdmin: u.isPlatformAdmin || shouldBeAdmin,
+      company,
+      subscription,
+      pendingPayment,
+      pendingInvitesForUser,
     };
   } catch (error) {
     wrapDbError('getOrCreateUser', error);
   }
 }
 
-export async function updateUserSettings(
+export async function createCompanyForUser(
   userId: number,
-  payload: { businessName?: string; currency?: CurrencyCode },
-): Promise<UserProfile> {
+  input: {
+    name: string;
+    nif?: string;
+    phone?: string;
+    email?: string;
+    currency: CurrencyCode;
+    planCode: PlanCode;
+  },
+): Promise<{ company: CompanyInfo; subscription: SubscriptionInfo }> {
   try {
-    const updated = await db
-      .update(users)
-      .set({
-        ...(payload.businessName !== undefined ? { businessName: payload.businessName } : {}),
-        ...(payload.currency !== undefined ? { currency: payload.currency } : {}),
-      })
-      .where(eq(users.id, userId))
-      .returning();
-    const u = updated[0];
-    return {
-      id: u.id,
-      uid: u.uid,
-      email: u.email,
-      displayName: u.displayName,
-      businessName: u.businessName,
-      currency: u.currency as CurrencyCode,
-    };
+    return await db.transaction(async (tx) => {
+      const [createdCompany] = await tx
+        .insert(companies)
+        .values({
+          name: input.name.trim(),
+          nif: input.nif?.trim() || null,
+          phone: input.phone?.trim() || null,
+          email: input.email?.trim() || null,
+          currency: input.currency,
+        })
+        .returning();
+
+      await tx
+        .update(users)
+        .set({
+          companyId: createdCompany.id,
+          businessName: createdCompany.name,
+          currency: createdCompany.currency,
+          role: 'owner',
+        })
+        .where(eq(users.id, userId));
+
+      // Attach any legacy single-user rows created before multi-tenant upgrade
+      await Promise.all([
+        tx
+          .update(products)
+          .set({ companyId: createdCompany.id })
+          .where(and(eq(products.userId, userId), isNull(products.companyId))),
+        tx
+          .update(stockMovements)
+          .set({ companyId: createdCompany.id })
+          .where(and(eq(stockMovements.userId, userId), isNull(stockMovements.companyId))),
+        tx
+          .update(customers)
+          .set({ companyId: createdCompany.id })
+          .where(and(eq(customers.userId, userId), isNull(customers.companyId))),
+        tx
+          .update(sales)
+          .set({ companyId: createdCompany.id })
+          .where(and(eq(sales.userId, userId), isNull(sales.companyId))),
+        tx
+          .update(financialEntries)
+          .set({ companyId: createdCompany.id })
+          .where(and(eq(financialEntries.userId, userId), isNull(financialEntries.companyId))),
+      ]);
+
+      const plan = SUBSCRIPTION_PLANS[input.planCode];
+      const [createdSub] = await tx
+        .insert(subscriptions)
+        .values({
+          companyId: createdCompany.id,
+          planCode: plan.code,
+          status: 'pendente', // Rule 4: NEVER active until payment is confirmed!
+          priceAmount: toFixed2(plan.monthlyPriceAOA),
+          currency: 'AOA',
+          billingCycle: 'mensal',
+        })
+        .returning();
+
+      return {
+        company: mapCompany(createdCompany),
+        subscription: mapSubscription(createdSub),
+      };
+    });
   } catch (error) {
-    wrapDbError('updateUserSettings', error);
+    wrapDbError('createCompanyForUser', error);
   }
 }
 
-// ==================== PRODUCTS ====================
+export async function updateCompanySettings(
+  companyId: number,
+  userId: number,
+  payload: { businessName?: string; currency?: CurrencyCode; nif?: string; phone?: string },
+) {
+  try {
+    await db.transaction(async (tx) => {
+      await tx
+        .update(companies)
+        .set({
+          ...(payload.businessName !== undefined ? { name: payload.businessName.trim() } : {}),
+          ...(payload.currency !== undefined ? { currency: payload.currency } : {}),
+          ...(payload.nif !== undefined ? { nif: payload.nif.trim() || null } : {}),
+          ...(payload.phone !== undefined ? { phone: payload.phone.trim() || null } : {}),
+        })
+        .where(eq(companies.id, companyId));
 
-export async function listProducts(userId: number): Promise<Product[]> {
+      if (payload.businessName !== undefined || payload.currency !== undefined) {
+        await tx
+          .update(users)
+          .set({
+            ...(payload.businessName !== undefined ? { businessName: payload.businessName.trim() } : {}),
+            ...(payload.currency !== undefined ? { currency: payload.currency } : {}),
+          })
+          .where(eq(users.id, userId));
+      }
+    });
+  } catch (error) {
+    wrapDbError('updateCompanySettings', error);
+  }
+}
+
+// ==================== SUBSCRIPTIONS & MANUAL PAYMENTS ====================
+
+export async function listCompanyPayments(companyId: number): Promise<SubscriptionPayment[]> {
+  try {
+    const rows = await db
+      .select()
+      .from(subscriptionPayments)
+      .where(eq(subscriptionPayments.companyId, companyId))
+      .orderBy(desc(subscriptionPayments.createdAt), desc(subscriptionPayments.id));
+    return rows.map((r) => mapSubscriptionPayment(r));
+  } catch (error) {
+    wrapDbError('listCompanyPayments', error);
+  }
+}
+
+export async function submitSubscriptionPayment(
+  companyId: number,
+  userId: number,
+  input: {
+    planCode: PlanCode;
+    paymentMethod: SubscriptionPaymentMethod;
+    referenceCode: string;
+    payerName: string;
+    notes?: string;
+  },
+): Promise<{ payment: SubscriptionPayment; subscription: SubscriptionInfo } | { error: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      const plan = SUBSCRIPTION_PLANS[input.planCode];
+
+      // Prevent duplicate pending payments for same company
+      const existingPending = await tx
+        .select()
+        .from(subscriptionPayments)
+        .where(
+          and(
+            eq(subscriptionPayments.companyId, companyId),
+            eq(subscriptionPayments.status, 'pendente'),
+          ),
+        )
+        .limit(1);
+
+      if (existingPending.length > 0) {
+        return {
+          error:
+            'Já existe um comprovativo de pagamento pendente de confirmação administrativa para esta empresa.',
+        };
+      }
+
+      // Find latest subscription or create a pending one
+      const existingSubs = await tx
+        .select()
+        .from(subscriptions)
+        .where(eq(subscriptions.companyId, companyId))
+        .orderBy(desc(subscriptions.createdAt), desc(subscriptions.id))
+        .limit(1);
+
+      let subRow = existingSubs[0];
+      if (!subRow) {
+        const [createdSub] = await tx
+          .insert(subscriptions)
+          .values({
+            companyId,
+            planCode: plan.code,
+            status: 'pendente',
+            priceAmount: toFixed2(plan.monthlyPriceAOA),
+            currency: 'AOA',
+            billingCycle: 'mensal',
+          })
+          .returning();
+        subRow = createdSub;
+      }
+
+      const [createdPayment] = await tx
+        .insert(subscriptionPayments)
+        .values({
+          companyId,
+          subscriptionId: subRow.id,
+          submittedByUserId: userId,
+          planCode: plan.code,
+          amount: toFixed2(plan.monthlyPriceAOA),
+          currency: 'AOA',
+          paymentMethod: input.paymentMethod,
+          referenceCode: input.referenceCode.trim(),
+          payerName: input.payerName.trim(),
+          notes: input.notes?.trim() || null,
+          status: 'pendente', // ALWAYS pending until admin confirms!
+        })
+        .returning();
+
+      return {
+        payment: mapSubscriptionPayment(createdPayment),
+        subscription: mapSubscription(subRow),
+      };
+    });
+  } catch (error) {
+    wrapDbError('submitSubscriptionPayment', error);
+  }
+}
+
+// ==================== COMPANY TEAM & INVITES ====================
+
+export async function listCompanyTeam(companyId: number): Promise<{
+  members: CompanyMember[];
+  invites: CompanyInvite[];
+}> {
+  try {
+    const [memberRows, inviteRows] = await Promise.all([
+      db
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          role: users.role,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .where(eq(users.companyId, companyId))
+        .orderBy(users.createdAt),
+      db
+        .select()
+        .from(companyInvites)
+        .where(
+          and(
+            eq(companyInvites.companyId, companyId),
+            eq(companyInvites.status, 'pendente'),
+          ),
+        )
+        .orderBy(desc(companyInvites.createdAt)),
+    ]);
+
+    return {
+      members: memberRows.map((m) => ({
+        id: m.id,
+        email: m.email,
+        displayName: m.displayName,
+        role: m.role as CompanyRole,
+        createdAt: m.createdAt.toISOString(),
+      })),
+      invites: inviteRows.map((i) => ({
+        id: i.id,
+        companyId: i.companyId,
+        email: i.email,
+        role: i.role as 'manager' | 'seller',
+        status: i.status as 'pendente' | 'aceite' | 'revogado',
+        createdAt: i.createdAt.toISOString(),
+      })),
+    };
+  } catch (error) {
+    wrapDbError('listCompanyTeam', error);
+  }
+}
+
+export async function inviteCompanyMember(
+  companyId: number,
+  invitedByUserId: number,
+  planCode: PlanCode,
+  input: { email: string; role: 'manager' | 'seller' },
+): Promise<CompanyInvite | { error: string }> {
+  try {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const maxUsers = SUBSCRIPTION_PLANS[planCode].maxUsers;
+
+    const [membersCountRow, pendingInvitesCountRow] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(users)
+        .where(eq(users.companyId, companyId)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(companyInvites)
+        .where(
+          and(
+            eq(companyInvites.companyId, companyId),
+            eq(companyInvites.status, 'pendente'),
+          ),
+        ),
+    ]);
+
+    const currentTotal =
+      (membersCountRow[0]?.count ?? 0) + (pendingInvitesCountRow[0]?.count ?? 0);
+    if (currentTotal >= maxUsers) {
+      return {
+        error: `Limite de ${maxUsers} utilizadores do plano ${SUBSCRIPTION_PLANS[planCode].name} atingido. Faça upgrade para o plano Profissional.`,
+      };
+    }
+
+    const existingMember = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.companyId, companyId), eq(users.email, normalizedEmail)))
+      .limit(1);
+    if (existingMember.length > 0) {
+      return { error: 'Este e-mail já faz parte da sua empresa.' };
+    }
+
+    const existingInvite = await db
+      .select({ id: companyInvites.id })
+      .from(companyInvites)
+      .where(
+        and(
+          eq(companyInvites.companyId, companyId),
+          eq(companyInvites.email, normalizedEmail),
+          eq(companyInvites.status, 'pendente'),
+        ),
+      )
+      .limit(1);
+    if (existingInvite.length > 0) {
+      return { error: 'Já existe um convite pendente para este e-mail.' };
+    }
+
+    const [created] = await db
+      .insert(companyInvites)
+      .values({
+        companyId,
+        email: normalizedEmail,
+        role: input.role,
+        status: 'pendente',
+        invitedByUserId,
+      })
+      .returning();
+
+    return {
+      id: created.id,
+      companyId: created.companyId,
+      email: created.email,
+      role: created.role as 'manager' | 'seller',
+      status: created.status as 'pendente' | 'aceite' | 'revogado',
+      createdAt: created.createdAt.toISOString(),
+    };
+  } catch (error) {
+    wrapDbError('inviteCompanyMember', error);
+  }
+}
+
+export async function revokeCompanyInvite(companyId: number, inviteId: number): Promise<boolean> {
+  try {
+    const updated = await db
+      .update(companyInvites)
+      .set({ status: 'revogado' })
+      .where(
+        and(
+          eq(companyInvites.id, inviteId),
+          eq(companyInvites.companyId, companyId),
+          eq(companyInvites.status, 'pendente'),
+        ),
+      )
+      .returning({ id: companyInvites.id });
+    return updated.length > 0;
+  } catch (error) {
+    wrapDbError('revokeCompanyInvite', error);
+  }
+}
+
+export async function removeCompanyMember(
+  companyId: number,
+  targetUserId: number,
+  actorUserId: number,
+): Promise<{ ok: true } | { error: string }> {
+  try {
+    if (targetUserId === actorUserId) {
+      return { error: 'Não pode remover a si próprio.' };
+    }
+    const [target] = await db
+      .select()
+      .from(users)
+      .where(and(eq(users.id, targetUserId), eq(users.companyId, companyId)))
+      .limit(1);
+    if (!target) return { error: 'Utilizador não encontrado na empresa.' };
+    if (target.role === 'owner') return { error: 'O proprietário não pode ser removido.' };
+
+    await db
+      .update(users)
+      .set({ companyId: null, role: 'owner' })
+      .where(and(eq(users.id, targetUserId), eq(users.companyId, companyId)));
+    return { ok: true };
+  } catch (error) {
+    wrapDbError('removeCompanyMember', error);
+  }
+}
+
+export async function acceptCompanyInvite(
+  userId: number,
+  userEmail: string,
+  inviteId: number,
+): Promise<{ ok: true } | { error: string }> {
+  try {
+    const normalizedEmail = userEmail.trim().toLowerCase();
+    return await db.transaction(async (tx) => {
+      const [invite] = await tx
+        .select()
+        .from(companyInvites)
+        .where(
+          and(
+            eq(companyInvites.id, inviteId),
+            eq(companyInvites.email, normalizedEmail),
+            eq(companyInvites.status, 'pendente'),
+          ),
+        )
+        .limit(1);
+
+      if (!invite) {
+        return { error: 'Convite inválido ou já utilizado.' };
+      }
+
+      const [company] = await tx
+        .select()
+        .from(companies)
+        .where(eq(companies.id, invite.companyId))
+        .limit(1);
+      if (!company) return { error: 'Empresa não encontrada.' };
+
+      await tx
+        .update(users)
+        .set({
+          companyId: company.id,
+          businessName: company.name,
+          currency: company.currency,
+          role: invite.role,
+        })
+        .where(eq(users.id, userId));
+
+      await tx
+        .update(companyInvites)
+        .set({ status: 'aceite' })
+        .where(eq(companyInvites.id, invite.id));
+
+      return { ok: true };
+    });
+  } catch (error) {
+    wrapDbError('acceptCompanyInvite', error);
+  }
+}
+
+// ==================== PLATFORM ADMIN (PAYMENT CONFIRMATION) ====================
+
+export async function getAdminOverview(): Promise<AdminOverview> {
+  try {
+    const [allCompanies, allUsers, allSubs, allPayments] = await Promise.all([
+      db.select().from(companies).orderBy(desc(companies.createdAt)),
+      db.select({ id: users.id, companyId: users.companyId }).from(users),
+      db.select().from(subscriptions).orderBy(desc(subscriptions.createdAt), desc(subscriptions.id)),
+      db.select().from(subscriptionPayments).orderBy(desc(subscriptionPayments.createdAt), desc(subscriptionPayments.id)),
+    ]);
+
+    const companyMap = new Map(allCompanies.map((c) => [c.id, c]));
+    const memberCountByCompany = new Map<number, number>();
+    for (const u of allUsers) {
+      if (!u.companyId) continue;
+      memberCountByCompany.set(u.companyId, (memberCountByCompany.get(u.companyId) ?? 0) + 1);
+    }
+
+    const latestSubByCompany = new Map<number, SubscriptionInfo>();
+    for (const s of allSubs) {
+      if (!latestSubByCompany.has(s.companyId)) {
+        latestSubByCompany.set(s.companyId, mapSubscription(s));
+      }
+    }
+
+    const payments = allPayments.map((p) =>
+      mapSubscriptionPayment(p, companyMap.get(p.companyId)?.name ?? `Empresa #${p.companyId}`),
+    );
+
+    const pendingCount = payments.filter((p) => p.status === 'pendente').length;
+    const confirmedRevenueAOA = payments
+      .filter((p) => p.status === 'confirmado')
+      .reduce((sum, p) => sum + p.amount, 0);
+
+    const companiesList = allCompanies.map((c) => ({
+      id: c.id,
+      name: c.name,
+      nif: c.nif,
+      email: c.email,
+      currency: (c.currency as CurrencyCode) || 'AOA',
+      membersCount: memberCountByCompany.get(c.id) ?? 0,
+      subscription: latestSubByCompany.get(c.id) ?? null,
+      createdAt: c.createdAt.toISOString(),
+    }));
+
+    const activeCompaniesCount = companiesList.filter(
+      (c) => c.subscription?.isCurrentlyActive,
+    ).length;
+
+    return {
+      companies: companiesList,
+      payments,
+      pendingCount,
+      activeCompaniesCount,
+      confirmedRevenueAOA,
+    };
+  } catch (error) {
+    wrapDbError('getAdminOverview', error);
+  }
+}
+
+export async function adminReviewSubscriptionPayment(
+  adminUserId: number,
+  paymentId: number,
+  action: 'confirmado' | 'rejeitado',
+  rejectionReason?: string,
+): Promise<SubscriptionPayment | { error: string }> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [payment] = await tx
+        .select()
+        .from(subscriptionPayments)
+        .where(eq(subscriptionPayments.id, paymentId))
+        .limit(1);
+
+      if (!payment) return { error: 'Pagamento não encontrado.' };
+      if (payment.status !== 'pendente') {
+        return { error: 'Este pagamento já foi analisado anteriormente.' };
+      }
+
+      const now = new Date();
+      const [updatedPayment] = await tx
+        .update(subscriptionPayments)
+        .set({
+          status: action,
+          reviewedByUserId: adminUserId,
+          reviewedAt: now,
+          rejectionReason: action === 'rejeitado' ? rejectionReason?.trim() || 'Pagamento não confirmado' : null,
+        })
+        .where(eq(subscriptionPayments.id, paymentId))
+        .returning();
+
+      if (action === 'confirmado') {
+        const [sub] = await tx
+          .select()
+          .from(subscriptions)
+          .where(eq(subscriptions.id, payment.subscriptionId))
+          .limit(1);
+
+        const baseTime =
+          sub && sub.status === 'ativa' && sub.expiresAt && sub.expiresAt > now
+            ? sub.expiresAt
+            : now;
+        const nextExpires = new Date(baseTime.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const startedAt = sub?.startedAt ?? now;
+
+        if (sub) {
+          await tx
+            .update(subscriptions)
+            .set({
+              planCode: payment.planCode,
+              priceAmount: payment.amount,
+              status: 'ativa',
+              startedAt,
+              expiresAt: nextExpires,
+              updatedAt: now,
+            })
+            .where(eq(subscriptions.id, sub.id));
+        } else {
+          await tx.insert(subscriptions).values({
+            companyId: payment.companyId,
+            planCode: payment.planCode,
+            priceAmount: payment.amount,
+            currency: payment.currency,
+            billingCycle: 'mensal',
+            status: 'ativa',
+            startedAt: now,
+            expiresAt: nextExpires,
+          });
+        }
+      }
+
+      return mapSubscriptionPayment(updatedPayment);
+    });
+  } catch (error) {
+    wrapDbError('adminReviewSubscriptionPayment', error);
+  }
+}
+
+export async function adminToggleCompanySuspension(
+  companyId: number,
+  action: 'suspender' | 'reativar',
+): Promise<{ ok: true } | { error: string }> {
+  try {
+    const [sub] = await db
+      .select()
+      .from(subscriptions)
+      .where(eq(subscriptions.companyId, companyId))
+      .orderBy(desc(subscriptions.createdAt), desc(subscriptions.id))
+      .limit(1);
+
+    if (!sub) return { error: 'Assinatura não encontrada.' };
+
+    await db
+      .update(subscriptions)
+      .set({
+        status: action === 'suspender' ? 'suspensa' : 'ativa',
+        updatedAt: new Date(),
+      })
+      .where(eq(subscriptions.id, sub.id));
+    return { ok: true };
+  } catch (error) {
+    wrapDbError('adminToggleCompanySuspension', error);
+  }
+}
+
+// ==================== COMPANY FULL BACKUP ====================
+
+export async function generateCompanyBackup(companyId: number) {
+  try {
+    const [
+      compRows,
+      memberRows,
+      subRows,
+      payRows,
+      prodRows,
+      movRows,
+      custRows,
+      saleRows,
+      finRows,
+    ] = await Promise.all([
+      db.select().from(companies).where(eq(companies.id, companyId)),
+      db
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          role: users.role,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .where(eq(users.companyId, companyId)),
+      db.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
+      db.select().from(subscriptionPayments).where(eq(subscriptionPayments.companyId, companyId)),
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(stockMovements).where(eq(stockMovements.companyId, companyId)),
+      db.select().from(customers).where(eq(customers.companyId, companyId)),
+      db.select().from(sales).where(eq(sales.companyId, companyId)),
+      db.select().from(financialEntries).where(eq(financialEntries.companyId, companyId)),
+    ]);
+
+    const salesWithItems = await attachSaleItems(saleRows);
+
+    return {
+      schemaVersion: '1.0',
+      exportedAt: new Date().toISOString(),
+      company: compRows[0] ? mapCompany(compRows[0]) : null,
+      members: memberRows,
+      subscriptions: subRows.map(mapSubscription),
+      subscriptionPayments: payRows.map((p) => mapSubscriptionPayment(p)),
+      products: prodRows.map(mapProduct),
+      stockMovements: movRows,
+      customers: custRows,
+      sales: salesWithItems,
+      financialEntries: finRows.map(mapFinancialEntry),
+    };
+  } catch (error) {
+    wrapDbError('generateCompanyBackup', error);
+  }
+}
+
+// ==================== PRODUCTS (COMPANY-SCOPED) ====================
+
+export async function listProducts(companyId: number): Promise<Product[]> {
   try {
     const rows = await db
       .select()
       .from(products)
-      .where(eq(products.userId, userId))
+      .where(eq(products.companyId, companyId))
       .orderBy(desc(products.updatedAt));
     return rows.map(mapProduct);
   } catch (error) {
@@ -168,7 +1007,9 @@ export async function listProducts(userId: number): Promise<Product[]> {
 }
 
 export async function createProduct(
+  companyId: number,
   userId: number,
+  planCode: PlanCode,
   input: {
     sku: string;
     name: string;
@@ -179,12 +1020,24 @@ export async function createProduct(
     stockQuantity: number;
     minStock: number;
   },
-): Promise<Product> {
+): Promise<Product | { error: string }> {
   try {
+    const maxProducts = SUBSCRIPTION_PLANS[planCode].maxProducts;
+    const countRow = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(products)
+      .where(eq(products.companyId, companyId));
+    if ((countRow[0]?.count ?? 0) >= maxProducts) {
+      return {
+        error: `Limite de ${maxProducts} produtos do plano ${SUBSCRIPTION_PLANS[planCode].name} atingido. Faça upgrade para o plano Profissional.`,
+      };
+    }
+
     return await db.transaction(async (tx) => {
       const [created] = await tx
         .insert(products)
         .values({
+          companyId,
           userId,
           sku: input.sku.trim().toUpperCase(),
           name: input.name.trim(),
@@ -200,6 +1053,7 @@ export async function createProduct(
 
       if (created.stockQuantity > 0) {
         await tx.insert(stockMovements).values({
+          companyId,
           userId,
           productId: created.id,
           type: 'entrada',
@@ -219,7 +1073,7 @@ export async function createProduct(
 }
 
 export async function updateProduct(
-  userId: number,
+  companyId: number,
   productId: number,
   input: {
     sku?: string;
@@ -246,7 +1100,7 @@ export async function updateProduct(
         ...(input.active !== undefined ? { active: input.active } : {}),
         updatedAt: new Date(),
       })
-      .where(and(eq(products.id, productId), eq(products.userId, userId)))
+      .where(and(eq(products.id, productId), eq(products.companyId, companyId)))
       .returning();
 
     return updated ? mapProduct(updated) : null;
@@ -255,11 +1109,11 @@ export async function updateProduct(
   }
 }
 
-export async function deleteProduct(userId: number, productId: number): Promise<boolean> {
+export async function deleteProduct(companyId: number, productId: number): Promise<boolean> {
   try {
     const deleted = await db
       .delete(products)
-      .where(and(eq(products.id, productId), eq(products.userId, userId)))
+      .where(and(eq(products.id, productId), eq(products.companyId, companyId)))
       .returning({ id: products.id });
     return deleted.length > 0;
   } catch (error) {
@@ -268,6 +1122,7 @@ export async function deleteProduct(userId: number, productId: number): Promise<
 }
 
 export async function adjustProductStock(
+  companyId: number,
   userId: number,
   productId: number,
   input: {
@@ -283,7 +1138,7 @@ export async function adjustProductStock(
       const [prod] = await tx
         .select()
         .from(products)
-        .where(and(eq(products.id, productId), eq(products.userId, userId)));
+        .where(and(eq(products.id, productId), eq(products.companyId, companyId)));
 
       if (!prod) {
         return { error: 'Produto não encontrado.' };
@@ -326,10 +1181,11 @@ export async function adjustProductStock(
             : {}),
           updatedAt: new Date(),
         })
-        .where(and(eq(products.id, productId), eq(products.userId, userId)))
+        .where(and(eq(products.id, productId), eq(products.companyId, companyId)))
         .returning();
 
       await tx.insert(stockMovements).values({
+        companyId,
         userId,
         productId,
         type: input.type,
@@ -343,6 +1199,7 @@ export async function adjustProductStock(
       if (input.type === 'entrada' && input.recordExpense && delta > 0 && effectiveCost > 0) {
         const today = isoDateKey(new Date());
         await tx.insert(financialEntries).values({
+          companyId,
           userId,
           type: 'despesa',
           category: 'Fornecedores',
@@ -362,7 +1219,10 @@ export async function adjustProductStock(
   }
 }
 
-export async function listStockMovements(userId: number, limitCount = 80): Promise<StockMovement[]> {
+export async function listStockMovements(
+  companyId: number,
+  limitCount = 80,
+): Promise<StockMovement[]> {
   try {
     const rows = await db
       .select({
@@ -380,7 +1240,7 @@ export async function listStockMovements(userId: number, limitCount = 80): Promi
       })
       .from(stockMovements)
       .innerJoin(products, eq(stockMovements.productId, products.id))
-      .where(eq(stockMovements.userId, userId))
+      .where(eq(stockMovements.companyId, companyId))
       .orderBy(desc(stockMovements.createdAt))
       .limit(limitCount);
 
@@ -402,14 +1262,14 @@ export async function listStockMovements(userId: number, limitCount = 80): Promi
   }
 }
 
-// ==================== CUSTOMERS ====================
+// ==================== CUSTOMERS (COMPANY-SCOPED) ====================
 
-export async function listCustomers(userId: number) {
+export async function listCustomers(companyId: number) {
   try {
     const rows = await db
       .select()
       .from(customers)
-      .where(eq(customers.userId, userId))
+      .where(eq(customers.companyId, companyId))
       .orderBy(customers.name);
     return rows.map((c) => ({
       id: c.id,
@@ -425,6 +1285,7 @@ export async function listCustomers(userId: number) {
 }
 
 export async function createCustomer(
+  companyId: number,
   userId: number,
   input: { name: string; phone?: string; email?: string; document?: string },
 ) {
@@ -432,6 +1293,7 @@ export async function createCustomer(
     const [created] = await db
       .insert(customers)
       .values({
+        companyId,
         userId,
         name: input.name.trim(),
         phone: input.phone?.trim() || null,
@@ -452,11 +1314,11 @@ export async function createCustomer(
   }
 }
 
-export async function deleteCustomer(userId: number, customerId: number): Promise<boolean> {
+export async function deleteCustomer(companyId: number, customerId: number): Promise<boolean> {
   try {
     const deleted = await db
       .delete(customers)
-      .where(and(eq(customers.id, customerId), eq(customers.userId, userId)))
+      .where(and(eq(customers.id, customerId), eq(customers.companyId, companyId)))
       .returning({ id: customers.id });
     return deleted.length > 0;
   } catch (error) {
@@ -464,7 +1326,7 @@ export async function deleteCustomer(userId: number, customerId: number): Promis
   }
 }
 
-// ==================== SALES ====================
+// ==================== SALES (COMPANY-SCOPED, PRESERVED) ====================
 
 async function attachSaleItems(
   saleRows: Array<typeof sales.$inferSelect>,
@@ -509,12 +1371,12 @@ async function attachSaleItems(
   }));
 }
 
-export async function listSales(userId: number, limitCount = 150): Promise<Sale[]> {
+export async function listSales(companyId: number, limitCount = 200): Promise<Sale[]> {
   try {
     const rows = await db
       .select()
       .from(sales)
-      .where(eq(sales.userId, userId))
+      .where(eq(sales.companyId, companyId))
       .orderBy(desc(sales.saleDate), desc(sales.id))
       .limit(limitCount);
     return await attachSaleItems(rows);
@@ -524,6 +1386,7 @@ export async function listSales(userId: number, limitCount = 150): Promise<Sale[
 }
 
 export async function createSale(
+  companyId: number,
   userId: number,
   input: {
     customerId?: number | null;
@@ -540,7 +1403,6 @@ export async function createSale(
         return { error: 'Adicione pelo menos um produto à venda.' };
       }
 
-      // Combine duplicate product lines defensively
       const merged = new Map<number, { quantity: number; unitPrice?: number }>();
       for (const item of input.items) {
         const qty = Math.floor(item.quantity);
@@ -557,7 +1419,7 @@ export async function createSale(
       const dbProducts = await tx
         .select()
         .from(products)
-        .where(and(eq(products.userId, userId), inArray(products.id, productIds)));
+        .where(and(eq(products.companyId, companyId), inArray(products.id, productIds)));
 
       const productMap = new Map(dbProducts.map((p) => [p.id, p]));
 
@@ -602,6 +1464,7 @@ export async function createSale(
       const discount = Math.min(Math.max(0, input.discount || 0), subtotal);
       const total = Math.max(0, subtotal - discount);
 
+      // Rule 5: A sale can be recorded WITHOUT a customer
       let customerId: number | null = null;
       let customerName = input.customerName?.trim() || 'Cliente Balcão';
 
@@ -609,18 +1472,17 @@ export async function createSale(
         const [cust] = await tx
           .select()
           .from(customers)
-          .where(and(eq(customers.id, input.customerId), eq(customers.userId, userId)));
+          .where(and(eq(customers.id, input.customerId), eq(customers.companyId, companyId)));
         if (cust) {
           customerId = cust.id;
           customerName = cust.name;
         }
       }
 
-      // Compute next sale number for this user
       const countResult = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(sales)
-        .where(eq(sales.userId, userId));
+        .where(eq(sales.companyId, companyId));
       const nextSeq = (countResult[0]?.count ?? 0) + 1;
       const saleNumber = `VD-${String(nextSeq).padStart(4, '0')}`;
       const now = new Date();
@@ -628,6 +1490,7 @@ export async function createSale(
       const [createdSale] = await tx
         .insert(sales)
         .values({
+          companyId,
           userId,
           saleNumber,
           customerId,
@@ -674,9 +1537,10 @@ export async function createSale(
         await tx
           .update(products)
           .set({ stockQuantity: newStock, updatedAt: now })
-          .where(and(eq(products.id, prep.product.id), eq(products.userId, userId)));
+          .where(and(eq(products.id, prep.product.id), eq(products.companyId, companyId)));
 
         await tx.insert(stockMovements).values({
+          companyId,
           userId,
           productId: prep.product.id,
           type: 'venda',
@@ -688,9 +1552,9 @@ export async function createSale(
         });
       }
 
-      // Register revenue automatically in financial ledger
       const todayStr = isoDateKey(now);
       await tx.insert(financialEntries).values({
+        companyId,
         userId,
         saleId: createdSale.id,
         type: 'receita',
@@ -724,13 +1588,17 @@ export async function createSale(
   }
 }
 
-export async function cancelSale(userId: number, saleId: number): Promise<Sale | { error: string }> {
+export async function cancelSale(
+  companyId: number,
+  userId: number,
+  saleId: number,
+): Promise<Sale | { error: string }> {
   try {
     return await db.transaction(async (tx) => {
       const [existingSale] = await tx
         .select()
         .from(sales)
-        .where(and(eq(sales.id, saleId), eq(sales.userId, userId)));
+        .where(and(eq(sales.id, saleId), eq(sales.companyId, companyId)));
 
       if (!existingSale) return { error: 'Venda não encontrada.' };
       if (existingSale.status === 'cancelada') return { error: 'Esta venda já está cancelada.' };
@@ -738,7 +1606,7 @@ export async function cancelSale(userId: number, saleId: number): Promise<Sale |
       const [updatedSale] = await tx
         .update(sales)
         .set({ status: 'cancelada' })
-        .where(and(eq(sales.id, saleId), eq(sales.userId, userId)))
+        .where(and(eq(sales.id, saleId), eq(sales.companyId, companyId)))
         .returning();
 
       const items = await tx
@@ -751,14 +1619,15 @@ export async function cancelSale(userId: number, saleId: number): Promise<Sale |
         const [prod] = await tx
           .select()
           .from(products)
-          .where(and(eq(products.id, item.productId), eq(products.userId, userId)));
+          .where(and(eq(products.id, item.productId), eq(products.companyId, companyId)));
         if (!prod) continue;
         const newStock = prod.stockQuantity + item.quantity;
         await tx
           .update(products)
           .set({ stockQuantity: newStock, updatedAt: new Date() })
-          .where(and(eq(products.id, prod.id), eq(products.userId, userId)));
+          .where(and(eq(products.id, prod.id), eq(products.companyId, companyId)));
         await tx.insert(stockMovements).values({
+          companyId,
           userId,
           productId: prod.id,
           type: 'estorno',
@@ -770,10 +1639,10 @@ export async function cancelSale(userId: number, saleId: number): Promise<Sale |
         });
       }
 
-      // Remove linked automatic revenue entry from financial ledger
+      // Remove linked automatic revenue entry so reports stay accurate while sale record stays preserved
       await tx
         .delete(financialEntries)
-        .where(and(eq(financialEntries.saleId, saleId), eq(financialEntries.userId, userId)));
+        .where(and(eq(financialEntries.saleId, saleId), eq(financialEntries.companyId, companyId)));
 
       return {
         id: updatedSale.id,
@@ -805,14 +1674,17 @@ export async function cancelSale(userId: number, saleId: number): Promise<Sale |
   }
 }
 
-// ==================== FINANCIAL ENTRIES ====================
+// ==================== FINANCIAL ENTRIES (COMPANY-SCOPED) ====================
 
-export async function listFinancialEntries(userId: number, limitCount = 200): Promise<FinancialEntry[]> {
+export async function listFinancialEntries(
+  companyId: number,
+  limitCount = 250,
+): Promise<FinancialEntry[]> {
   try {
     const rows = await db
       .select()
       .from(financialEntries)
-      .where(eq(financialEntries.userId, userId))
+      .where(eq(financialEntries.companyId, companyId))
       .orderBy(desc(financialEntries.dueDate), desc(financialEntries.id))
       .limit(limitCount);
     return rows.map(mapFinancialEntry);
@@ -822,6 +1694,7 @@ export async function listFinancialEntries(userId: number, limitCount = 200): Pr
 }
 
 export async function createFinancialEntry(
+  companyId: number,
   userId: number,
   input: {
     type: FinancialType;
@@ -838,6 +1711,7 @@ export async function createFinancialEntry(
     const [created] = await db
       .insert(financialEntries)
       .values({
+        companyId,
         userId,
         type: input.type,
         category: input.category.trim(),
@@ -856,7 +1730,7 @@ export async function createFinancialEntry(
 }
 
 export async function toggleFinancialEntryStatus(
-  userId: number,
+  companyId: number,
   entryId: number,
   status: FinancialStatus,
 ): Promise<FinancialEntry | null> {
@@ -868,7 +1742,7 @@ export async function toggleFinancialEntryStatus(
         status,
         paidDate: status === 'pago' ? today : null,
       })
-      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)))
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.companyId, companyId)))
       .returning();
     return updated ? mapFinancialEntry(updated) : null;
   } catch (error) {
@@ -877,32 +1751,33 @@ export async function toggleFinancialEntryStatus(
 }
 
 export async function deleteFinancialEntry(
-  userId: number,
+  companyId: number,
   entryId: number,
 ): Promise<boolean | { error: string }> {
   try {
     const [row] = await db
       .select()
       .from(financialEntries)
-      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)));
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.companyId, companyId)));
     if (!row) return false;
     if (row.saleId) {
       return {
-        error: 'Este lançamento está vinculado a uma venda. Cancele a venda na aba Vendas para estorná-lo.',
+        error:
+          'Este lançamento está vinculado a uma venda. Cancele a venda na aba Vendas para estorná-lo.',
       };
     }
     await db
       .delete(financialEntries)
-      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.userId, userId)));
+      .where(and(eq(financialEntries.id, entryId), eq(financialEntries.companyId, companyId)));
     return true;
   } catch (error) {
     wrapDbError('deleteFinancialEntry', error);
   }
 }
 
-// ==================== DASHBOARD & REPORTS ====================
+// ==================== DASHBOARD & REPORTS (COMPANY-SCOPED) ====================
 
-export async function getDashboardSummary(userId: number): Promise<DashboardSummary> {
+export async function getDashboardSummary(companyId: number): Promise<DashboardSummary> {
   try {
     const now = new Date();
     const start30 = new Date(now);
@@ -916,18 +1791,18 @@ export async function getDashboardSummary(userId: number): Promise<DashboardSumm
     const start30Str = isoDateKey(start30);
 
     const [allProducts, recentSalesRows, sales60Rows, allEntries] = await Promise.all([
-      db.select().from(products).where(eq(products.userId, userId)),
+      db.select().from(products).where(eq(products.companyId, companyId)),
       db
         .select()
         .from(sales)
-        .where(eq(sales.userId, userId))
+        .where(eq(sales.companyId, companyId))
         .orderBy(desc(sales.saleDate), desc(sales.id))
         .limit(8),
       db
         .select()
         .from(sales)
-        .where(and(eq(sales.userId, userId), gte(sales.saleDate, start60))),
-      db.select().from(financialEntries).where(eq(financialEntries.userId, userId)),
+        .where(and(eq(sales.companyId, companyId), gte(sales.saleDate, start60))),
+      db.select().from(financialEntries).where(eq(financialEntries.companyId, companyId)),
     ]);
 
     const mappedProducts = allProducts.map(mapProduct);
@@ -984,7 +1859,6 @@ export async function getDashboardSummary(userId: number): Promise<DashboardSumm
     const salesCount = currentSales.length;
     const averageTicket = salesCount > 0 ? salesRevenue / salesCount : 0;
 
-    // Build 30-day series
     const dayMap = new Map<string, { receita: number; despesa: number; cmv: number }>();
     for (let i = 29; i >= 0; i--) {
       const d = new Date(now);
@@ -1005,11 +1879,8 @@ export async function getDashboardSummary(userId: number): Promise<DashboardSumm
       if (e.status !== 'pago' || e.dueDate < start30Str) continue;
       const bucket = dayMap.get(e.dueDate);
       if (!bucket) continue;
-      if (e.type === 'despesa') {
-        bucket.despesa += toNum(e.amount);
-      } else if (!e.saleId) {
-        bucket.receita += toNum(e.amount);
-      }
+      if (e.type === 'despesa') bucket.despesa += toNum(e.amount);
+      else if (!e.saleId) bucket.receita += toNum(e.amount);
     }
 
     const cashflowSeries = Array.from(dayMap.entries()).map(([date, vals]) => ({
@@ -1046,7 +1917,7 @@ export async function getDashboardSummary(userId: number): Promise<DashboardSumm
   }
 }
 
-export async function getReportData(userId: number, periodDays: number): Promise<ReportData> {
+export async function getReportData(companyId: number, periodDays: number): Promise<ReportData> {
   try {
     const safeDays = Math.min(Math.max(7, Math.floor(periodDays || 30)), 365);
     const now = new Date();
@@ -1059,12 +1930,12 @@ export async function getReportData(userId: number, periodDays: number): Promise
       db
         .select()
         .from(sales)
-        .where(and(eq(sales.userId, userId), gte(sales.saleDate, start))),
+        .where(and(eq(sales.companyId, companyId), gte(sales.saleDate, start))),
       db
         .select()
         .from(financialEntries)
-        .where(and(eq(financialEntries.userId, userId), gte(financialEntries.dueDate, startStr))),
-      db.select().from(products).where(eq(products.userId, userId)),
+        .where(and(eq(financialEntries.companyId, companyId), gte(financialEntries.dueDate, startStr))),
+      db.select().from(products).where(eq(products.companyId, companyId)),
     ]);
 
     const productCategoryById = new Map<number, string>(
@@ -1095,14 +1966,12 @@ export async function getReportData(userId: number, periodDays: number): Promise
     const salesCount = completedSales.length;
     const averageTicket = salesCount > 0 ? netRevenue / salesCount : 0;
 
-    // Fetch items for completed sales
     const completedIds = completedSales.map((s) => s.id);
     const items =
       completedIds.length > 0
         ? await db.select().from(saleItems).where(inArray(saleItems.saleId, completedIds))
         : [];
 
-    // Top products
     const productStats = new Map<
       string,
       { productName: string; productSku: string; quantitySold: number; revenue: number; cost: number }
@@ -1150,7 +2019,6 @@ export async function getReportData(userId: number, periodDays: number): Promise
       }))
       .sort((a, b) => b.revenue - a.revenue);
 
-    // By payment method
     const payMap = new Map<PaymentMethod, { count: number; total: number }>();
     for (const s of completedSales) {
       const m = s.paymentMethod as PaymentMethod;
@@ -1168,7 +2036,6 @@ export async function getReportData(userId: number, periodDays: number): Promise
       }))
       .sort((a, b) => b.total - a.total);
 
-    // By expense category
     const expMap = new Map<string, number>();
     for (const e of periodEntries) {
       if (e.type !== 'despesa' || e.status !== 'pago') continue;
@@ -1178,7 +2045,6 @@ export async function getReportData(userId: number, periodDays: number): Promise
       .map(([category, total]) => ({ category, total: Number(total.toFixed(2)) }))
       .sort((a, b) => b.total - a.total);
 
-    // Series by day (or week buckets if > 90 days)
     const seriesMap = new Map<string, { receita: number; cmv: number; despesas: number }>();
     if (safeDays <= 90) {
       for (let i = safeDays - 1; i >= 0; i--) {
@@ -1202,7 +2068,6 @@ export async function getReportData(userId: number, periodDays: number): Promise
         else if (!e.saleId) b.receita += toNum(e.amount);
       }
     } else {
-      // Group by YYYY-MM
       for (const s of completedSales) {
         const key = isoDateKey(s.saleDate).slice(0, 7);
         const b = seriesMap.get(key) ?? { receita: 0, cmv: 0, despesas: 0 };
@@ -1259,41 +2124,45 @@ export async function getReportData(userId: number, periodDays: number): Promise
 
 // ==================== OPTIONAL DEMO SEED ====================
 
-export async function seedSampleDataForUser(userId: number): Promise<{ seeded: boolean; message: string }> {
+export async function seedSampleDataForCompany(
+  companyId: number,
+  userId: number,
+): Promise<{ seeded: boolean; message: string }> {
   try {
     return await db.transaction(async (tx) => {
       const existingProducts = await tx
         .select({ id: products.id })
         .from(products)
-        .where(eq(products.userId, userId))
+        .where(eq(products.companyId, companyId))
         .limit(1);
 
       if (existingProducts.length > 0) {
         return {
           seeded: false,
-          message: 'Você já possui produtos cadastrados. Os dados existentes foram mantidos.',
+          message: 'A empresa já possui produtos cadastrados. Os dados existentes foram mantidos.',
         };
       }
 
       const sampleProducts = [
-        { sku: 'TEC-101', name: 'Fone Bluetooth Studio Pro', category: 'Eletrônicos', unit: 'un', costPrice: '145.00', salePrice: '289.90', stockQuantity: 24, minStock: 6 },
-        { sku: 'INF-204', name: 'Teclado Mecânico Compacto', category: 'Informática', unit: 'un', costPrice: '185.00', salePrice: '369.00', stockQuantity: 12, minStock: 5 },
-        { sku: 'INF-209', name: 'Mouse Ergonômico Sem Fio', category: 'Informática', unit: 'un', costPrice: '72.00', salePrice: '149.90', stockQuantity: 31, minStock: 8 },
-        { sku: 'ACE-310', name: 'Suporte Alumínio para Notebook', category: 'Acessórios', unit: 'un', costPrice: '68.00', salePrice: '139.00', stockQuantity: 4, minStock: 6 },
-        { sku: 'ACE-315', name: 'Hub USB-C 7 em 1', category: 'Acessórios', unit: 'un', costPrice: '94.00', salePrice: '198.00', stockQuantity: 3, minStock: 5 },
-        { sku: 'CAS-402', name: 'Luminária LED de Mesa', category: 'Casa & Escritório', unit: 'un', costPrice: '58.00', salePrice: '129.90', stockQuantity: 18, minStock: 5 },
-        { sku: 'ACE-322', name: 'Mochila Executiva Impermeável', category: 'Acessórios', unit: 'un', costPrice: '120.00', salePrice: '259.00', stockQuantity: 0, minStock: 4 },
-        { sku: 'TEC-118', name: 'Webcam Full HD 1080p', category: 'Eletrônicos', unit: 'un', costPrice: '110.00', salePrice: '229.00', stockQuantity: 14, minStock: 4 },
+        { sku: 'TEC-101', name: 'Fone Bluetooth Studio Pro', category: 'Eletrônicos', unit: 'un', costPrice: '14500.00', salePrice: '28900.00', stockQuantity: 24, minStock: 6 },
+        { sku: 'INF-204', name: 'Teclado Mecânico Compacto', category: 'Informática', unit: 'un', costPrice: '18500.00', salePrice: '36900.00', stockQuantity: 12, minStock: 5 },
+        { sku: 'INF-209', name: 'Mouse Ergonômico Sem Fio', category: 'Informática', unit: 'un', costPrice: '7200.00', salePrice: '14900.00', stockQuantity: 31, minStock: 8 },
+        { sku: 'ACE-310', name: 'Suporte Alumínio para Portátil', category: 'Acessórios', unit: 'un', costPrice: '6800.00', salePrice: '13900.00', stockQuantity: 4, minStock: 6 },
+        { sku: 'ACE-315', name: 'Hub USB-C 7 em 1', category: 'Acessórios', unit: 'un', costPrice: '9400.00', salePrice: '19800.00', stockQuantity: 3, minStock: 5 },
+        { sku: 'CAS-402', name: 'Candeeiro LED de Mesa', category: 'Casa & Escritório', unit: 'un', costPrice: '5800.00', salePrice: '12900.00', stockQuantity: 18, minStock: 5 },
+        { sku: 'ACE-322', name: 'Mochila Executiva Impermeável', category: 'Acessórios', unit: 'un', costPrice: '12000.00', salePrice: '25900.00', stockQuantity: 0, minStock: 4 },
+        { sku: 'TEC-118', name: 'Webcam Full HD 1080p', category: 'Eletrônicos', unit: 'un', costPrice: '11000.00', salePrice: '22900.00', stockQuantity: 14, minStock: 4 },
       ];
 
       const insertedProducts = await tx
         .insert(products)
-        .values(sampleProducts.map((p) => ({ ...p, userId, active: true })))
+        .values(sampleProducts.map((p) => ({ ...p, companyId, userId, active: true })))
         .returning();
 
       for (const p of insertedProducts) {
         if (p.stockQuantity > 0) {
           await tx.insert(stockMovements).values({
+            companyId,
             userId,
             productId: p.id,
             type: 'entrada',
@@ -1309,10 +2178,10 @@ export async function seedSampleDataForUser(userId: number): Promise<{ seeded: b
       const sampleCustomers = await tx
         .insert(customers)
         .values([
-          { userId, name: 'Mariana Souza', phone: '(11) 98412-3301', email: 'mariana.souza@exemplo.com' },
-          { userId, name: 'Carlos Eduardo Lima', phone: '(21) 99124-8820', email: 'carlos.lima@exemplo.com' },
-          { userId, name: 'Estúdio Norte Ltda', phone: '(31) 3284-1190', email: 'compras@estudionorte.com' },
-          { userId, name: 'Beatriz Almeida', phone: '(41) 98755-4412', email: 'beatriz.a@exemplo.com' },
+          { companyId, userId, name: 'Mariana Souza', phone: '+244 923 112 301', email: 'mariana.souza@exemplo.ao' },
+          { companyId, userId, name: 'Carlos Eduardo Lima', phone: '+244 934 512 820', email: 'carlos.lima@exemplo.ao' },
+          { companyId, userId, name: 'Estúdio Norte Lda', phone: '+244 222 384 190', email: 'compras@estudionorte.ao' },
+          { companyId, userId, name: 'Beatriz Almeida', phone: '+244 912 755 412', email: 'beatriz.a@exemplo.ao' },
         ])
         .returning();
 
@@ -1324,23 +2193,23 @@ export async function seedSampleDataForUser(userId: number): Promise<{ seeded: b
         discount: number;
         lines: Array<{ prodIdx: number; qty: number }>;
       }> = [
-        { daysAgo: 24, customerIdx: 0, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 1 }] },
-        { daysAgo: 20, customerIdx: 2, paymentMethod: 'transferencia', discount: 50, lines: [{ prodIdx: 1, qty: 2 }, { prodIdx: 3, qty: 2 }] },
-        { daysAgo: 17, customerIdx: 1, paymentMethod: 'cartao_credito', discount: 0, lines: [{ prodIdx: 5, qty: 2 }, { prodIdx: 7, qty: 1 }] },
-        { daysAgo: 14, customerIdx: null, paymentMethod: 'dinheiro', discount: 10, lines: [{ prodIdx: 2, qty: 2 }] },
-        { daysAgo: 11, customerIdx: 3, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 0, qty: 1 }, { prodIdx: 4, qty: 2 }] },
-        { daysAgo: 8, customerIdx: 2, paymentMethod: 'cartao_credito', discount: 40, lines: [{ prodIdx: 1, qty: 1 }, { prodIdx: 7, qty: 2 }, { prodIdx: 3, qty: 1 }] },
+        { daysAgo: 24, customerIdx: 0, paymentMethod: 'multicaixa', discount: 0, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 1 }] },
+        { daysAgo: 20, customerIdx: 2, paymentMethod: 'transferencia', discount: 5000, lines: [{ prodIdx: 1, qty: 2 }, { prodIdx: 3, qty: 2 }] },
+        { daysAgo: 17, customerIdx: 1, paymentMethod: 'multicaixa', discount: 0, lines: [{ prodIdx: 5, qty: 2 }, { prodIdx: 7, qty: 1 }] },
+        { daysAgo: 14, customerIdx: null, paymentMethod: 'dinheiro', discount: 1000, lines: [{ prodIdx: 2, qty: 2 }] },
+        { daysAgo: 11, customerIdx: 3, paymentMethod: 'multicaixa', discount: 0, lines: [{ prodIdx: 0, qty: 1 }, { prodIdx: 4, qty: 2 }] },
+        { daysAgo: 8, customerIdx: 2, paymentMethod: 'transferencia', discount: 4000, lines: [{ prodIdx: 1, qty: 1 }, { prodIdx: 7, qty: 2 }, { prodIdx: 3, qty: 1 }] },
         { daysAgo: 5, customerIdx: 0, paymentMethod: 'cartao_debito', discount: 0, lines: [{ prodIdx: 5, qty: 3 }] },
-        { daysAgo: 3, customerIdx: 1, paymentMethod: 'pix', discount: 20, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 2 }] },
+        { daysAgo: 3, customerIdx: 1, paymentMethod: 'multicaixa', discount: 2000, lines: [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 2 }] },
         { daysAgo: 1, customerIdx: 3, paymentMethod: 'cartao_credito', discount: 0, lines: [{ prodIdx: 1, qty: 1 }, { prodIdx: 4, qty: 1 }] },
-        { daysAgo: 0, customerIdx: null, paymentMethod: 'pix', discount: 0, lines: [{ prodIdx: 7, qty: 1 }, { prodIdx: 5, qty: 1 }] },
+        { daysAgo: 0, customerIdx: null, paymentMethod: 'dinheiro', discount: 0, lines: [{ prodIdx: 7, qty: 1 }, { prodIdx: 5, qty: 1 }] },
       ];
 
       let seq = 1;
       for (const plan of salesPlans) {
         const sDate = new Date(now);
         sDate.setDate(sDate.getDate() - plan.daysAgo);
-        sDate.setHours(10 + (seq % 8), 15 + (seq * 7) % 40, 0, 0);
+        sDate.setHours(10 + (seq % 8), 15 + ((seq * 7) % 40), 0, 0);
 
         let subtotal = 0;
         let totalCost = 0;
@@ -1362,6 +2231,7 @@ export async function seedSampleDataForUser(userId: number): Promise<{ seeded: b
         const [createdSale] = await tx
           .insert(sales)
           .values({
+            companyId,
             userId,
             saleNumber,
             customerId: cust?.id ?? null,
@@ -1391,6 +2261,7 @@ export async function seedSampleDataForUser(userId: number): Promise<{ seeded: b
 
         const dateStr = isoDateKey(sDate);
         await tx.insert(financialEntries).values({
+          companyId,
           userId,
           saleId: createdSale.id,
           type: 'receita',
@@ -1411,17 +2282,17 @@ export async function seedSampleDataForUser(userId: number): Promise<{ seeded: b
       };
 
       await tx.insert(financialEntries).values([
-        { userId, type: 'despesa', category: 'Aluguel', description: 'Aluguel da loja / escritório', amount: '1650.00', paymentMethod: 'transferencia', status: 'pago', dueDate: dAgo(18), paidDate: dAgo(18) },
-        { userId, type: 'despesa', category: 'Internet / Software', description: 'ERP, hospedagem e fibra óptica', amount: '249.90', paymentMethod: 'cartao_credito', status: 'pago', dueDate: dAgo(12), paidDate: dAgo(12) },
-        { userId, type: 'despesa', category: 'Marketing', description: 'Anúncios e campanhas digitais', amount: '480.00', paymentMethod: 'cartao_credito', status: 'pago', dueDate: dAgo(9), paidDate: dAgo(9) },
-        { userId, type: 'despesa', category: 'Energia / Água', description: 'Conta de energia elétrica', amount: '215.40', paymentMethod: 'pix', status: 'pago', dueDate: dAgo(6), paidDate: dAgo(6) },
-        { userId, type: 'despesa', category: 'Fornecedores', description: 'Reposição de lote de acessórios', amount: '890.00', paymentMethod: 'transferencia', status: 'pendente', dueDate: dAgo(-5), paidDate: null },
-        { userId, type: 'despesa', category: 'Impostos', description: 'Guia mensal de impostos (previsão)', amount: '340.00', paymentMethod: 'pix', status: 'pendente', dueDate: dAgo(-8), paidDate: null },
+        { companyId, userId, type: 'despesa', category: 'Aluguel / Renda', description: 'Renda mensal da loja', amount: '150000.00', paymentMethod: 'transferencia', status: 'pago', dueDate: dAgo(18), paidDate: dAgo(18) },
+        { companyId, userId, type: 'despesa', category: 'Internet / Software', description: 'Fibra óptica e serviços cloud', amount: '28000.00', paymentMethod: 'multicaixa', status: 'pago', dueDate: dAgo(12), paidDate: dAgo(12) },
+        { companyId, userId, type: 'despesa', category: 'Marketing', description: 'Campanhas nas redes sociais', amount: '45000.00', paymentMethod: 'multicaixa', status: 'pago', dueDate: dAgo(9), paidDate: dAgo(9) },
+        { companyId, userId, type: 'despesa', category: 'Energia / Água', description: 'Energia elétrica e água', amount: '19500.00', paymentMethod: 'multicaixa', status: 'pago', dueDate: dAgo(6), paidDate: dAgo(6) },
+        { companyId, userId, type: 'despesa', category: 'Fornecedores', description: 'Reposição de lote de acessórios', amount: '89000.00', paymentMethod: 'transferencia', status: 'pendente', dueDate: dAgo(-5), paidDate: null },
+        { companyId, userId, type: 'despesa', category: 'Impostos', description: 'Imposto industrial / IVA (previsão)', amount: '34000.00', paymentMethod: 'transferencia', status: 'pendente', dueDate: dAgo(-8), paidDate: null },
       ]);
 
-      return { seeded: true, message: 'Dados de exemplo carregados com sucesso.' };
+      return { seeded: true, message: 'Dados de exemplo carregados com sucesso (em Kwanzas).' };
     });
   } catch (error) {
-    wrapDbError('seedSampleDataForUser', error);
+    wrapDbError('seedSampleDataForCompany', error);
   }
 }

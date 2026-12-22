@@ -1,12 +1,16 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
+  acceptCompanyInvite,
   adjustProductStock,
+  adminReviewSubscriptionPayment,
+  adminToggleCompanySuspension,
   cancelSale,
+  createCompanyForUser,
   createCustomer,
   createFinancialEntry,
   createProduct,
@@ -14,19 +18,28 @@ import {
   deleteCustomer,
   deleteFinancialEntry,
   deleteProduct,
+  generateCompanyBackup,
+  getAdminOverview,
   getDashboardSummary,
   getOrCreateUser,
   getReportData,
+  inviteCompanyMember,
+  listCompanyPayments,
+  listCompanyTeam,
   listCustomers,
   listFinancialEntries,
   listProducts,
   listSales,
   listStockMovements,
-  seedSampleDataForUser,
+  removeCompanyMember,
+  revokeCompanyInvite,
+  seedSampleDataForCompany,
+  submitSubscriptionPayment,
   toggleFinancialEntryStatus,
+  updateCompanySettings,
   updateProduct,
-  updateUserSettings,
 } from './src/db/queries.ts';
+import type { PlanCode, UserProfile } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,23 +49,124 @@ const PORT = Number(process.env['PORT'] ?? 3000);
 
 app.use(express.json({ limit: '1mb' }));
 
-// Health check (unauthenticated)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok' });
 });
 
-// Helper to resolve local DB user id from verified Firebase UID
-async function resolveUser(req: AuthRequest) {
+interface ContextRequest extends AuthRequest {
+  profile?: UserProfile;
+}
+
+async function resolveProfile(req: AuthRequest): Promise<UserProfile> {
   const uid = req.user!.uid;
   const email = req.user!.email ?? '';
   const name = typeof req.user!.name === 'string' ? req.user!.name : null;
-  return await getOrCreateUser(uid, email, name);
+  const emailVerified = Boolean(req.user!.email_verified);
+  return await getOrCreateUser(uid, email, name, emailVerified);
 }
 
-// Validation schemas
+// Middleware: requires authenticated user with a company AND an active confirmed subscription
+const requireActiveSubscription = async (
+  req: ContextRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const profile = await resolveProfile(req);
+    req.profile = profile;
+
+    if (!profile.companyId || !profile.company) {
+      res.status(403).json({
+        error: 'É necessário criar ou aceitar um convite de empresa antes de aceder ao sistema.',
+        code: 'COMPANY_REQUIRED',
+      });
+      return;
+    }
+
+    if (!profile.subscription || !profile.subscription.isCurrentlyActive) {
+      res.status(403).json({
+        error:
+          'A assinatura da sua empresa não está ativa. Efetue o pagamento e aguarde a confirmação administrativa.',
+        code: 'SUBSCRIPTION_REQUIRED',
+      });
+      return;
+    }
+
+    next();
+  } catch (err) {
+    console.error('requireActiveSubscription error:', err);
+    res.status(500).json({ error: 'Erro ao validar acesso da empresa.' });
+  }
+};
+
+// Middleware: requires Profissional plan (for Financial, Reports, Full Backup)
+const requireProPlan = (req: ContextRequest, res: Response, next: NextFunction): void => {
+  const plan = req.profile?.subscription?.planCode;
+  if (plan !== 'profissional') {
+    res.status(403).json({
+      error:
+        'Esta funcionalidade está disponível no plano Profissional. Atualize a sua assinatura para desbloquear.',
+      code: 'PLAN_UPGRADE_REQUIRED',
+    });
+    return;
+  }
+  next();
+};
+
+// Middleware: requires Platform Admin (for confirming manual payments)
+const requirePlatformAdmin = async (
+  req: ContextRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const profile = await resolveProfile(req);
+    req.profile = profile;
+    if (!profile.isPlatformAdmin) {
+      res.status(403).json({ error: 'Acesso restrito à administração da plataforma.' });
+      return;
+    }
+    next();
+  } catch (err) {
+    console.error('requirePlatformAdmin error:', err);
+    res.status(500).json({ error: 'Erro ao verificar permissões administrativas.' });
+  }
+};
+
+// ==================== VALIDATION SCHEMAS ====================
+
+const companyCreateSchema = z.object({
+  name: z.string().min(2).max(140),
+  nif: z.string().max(40).optional(),
+  phone: z.string().max(40).optional(),
+  email: z.string().email().optional().or(z.literal('')),
+  currency: z.enum(['AOA', 'BRL', 'EUR', 'USD']).default('AOA'),
+  planCode: z.enum(['basico', 'profissional']).default('basico'),
+});
+
 const settingsSchema = z.object({
   businessName: z.string().min(1).max(120).optional(),
-  currency: z.enum(['BRL', 'EUR', 'USD']).optional(),
+  currency: z.enum(['AOA', 'BRL', 'EUR', 'USD']).optional(),
+  nif: z.string().max(40).optional(),
+  phone: z.string().max(40).optional(),
+});
+
+const paymentSubmitSchema = z.object({
+  planCode: z.enum(['basico', 'profissional']),
+  paymentMethod: z.enum(['multicaixa', 'transferencia']),
+  referenceCode: z.string().min(3).max(100),
+  payerName: z.string().min(2).max(140),
+  notes: z.string().max(400).optional(),
+});
+
+const inviteSchema = z.object({
+  email: z.string().email().max(160),
+  role: z.enum(['manager', 'seller']).default('seller'),
+});
+
+const adminReviewSchema = z.object({
+  action: z.enum(['confirmado', 'rejeitado']),
+  rejectionReason: z.string().max(300).optional(),
 });
 
 const productCreateSchema = z.object({
@@ -60,8 +174,8 @@ const productCreateSchema = z.object({
   name: z.string().min(1).max(160),
   category: z.string().min(1).max(80),
   unit: z.string().min(1).max(16).default('un'),
-  costPrice: z.coerce.number().min(0).max(9999999),
-  salePrice: z.coerce.number().min(0).max(9999999),
+  costPrice: z.coerce.number().min(0).max(999999999),
+  salePrice: z.coerce.number().min(0).max(999999999),
   stockQuantity: z.coerce.number().int().min(0).max(1000000).default(0),
   minStock: z.coerce.number().int().min(0).max(1000000).default(5),
 });
@@ -71,8 +185,8 @@ const productUpdateSchema = z.object({
   name: z.string().min(1).max(160).optional(),
   category: z.string().min(1).max(80).optional(),
   unit: z.string().min(1).max(16).optional(),
-  costPrice: z.coerce.number().min(0).max(9999999).optional(),
-  salePrice: z.coerce.number().min(0).max(9999999).optional(),
+  costPrice: z.coerce.number().min(0).max(999999999).optional(),
+  salePrice: z.coerce.number().min(0).max(999999999).optional(),
   minStock: z.coerce.number().int().min(0).max(1000000).optional(),
   active: z.boolean().optional(),
 });
@@ -81,7 +195,7 @@ const stockAdjustSchema = z.object({
   type: z.enum(['entrada', 'saida', 'ajuste']),
   quantity: z.coerce.number().int().min(0).max(1000000),
   reason: z.string().min(1).max(200),
-  unitCost: z.coerce.number().min(0).max(9999999).optional(),
+  unitCost: z.coerce.number().min(0).max(999999999).optional(),
   recordExpense: z.boolean().optional(),
 });
 
@@ -96,20 +210,21 @@ const saleCreateSchema = z.object({
   customerId: z.number().int().positive().nullable().optional(),
   customerName: z.string().max(140).optional(),
   paymentMethod: z.enum([
+    'multicaixa',
     'pix',
     'cartao_credito',
     'cartao_debito',
     'dinheiro',
     'transferencia',
   ]),
-  discount: z.coerce.number().min(0).max(9999999).default(0),
+  discount: z.coerce.number().min(0).max(999999999).default(0),
   notes: z.string().max(400).optional(),
   items: z
     .array(
       z.object({
         productId: z.number().int().positive(),
         quantity: z.number().int().positive().max(100000),
-        unitPrice: z.number().min(0).max(9999999).optional(),
+        unitPrice: z.number().min(0).max(999999999).optional(),
       }),
     )
     .min(1)
@@ -120,7 +235,7 @@ const financialEntrySchema = z.object({
   type: z.enum(['receita', 'despesa']),
   category: z.string().min(1).max(80),
   description: z.string().min(1).max(220),
-  amount: z.coerce.number().positive().max(9999999),
+  amount: z.coerce.number().positive().max(999999999),
   paymentMethod: z.string().max(40).nullable().optional(),
   status: z.enum(['pago', 'pendente']).default('pago'),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -136,15 +251,61 @@ function parseIdParam(raw: string): number | null {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-// ==================== ME & SETTINGS ====================
+// ==================== ME, ONBOARDING & SUBSCRIPTIONS ====================
 
 app.get('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    res.json({ user });
+    const profile = await resolveProfile(req);
+    res.json({ user: profile });
   } catch (err) {
     console.error('/api/me error:', err);
     res.status(500).json({ error: 'Erro ao carregar perfil.' });
+  }
+});
+
+app.post('/api/company/register', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = companyCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Verifique os dados da empresa antes de continuar.' });
+    return;
+  }
+  try {
+    const profile = await resolveProfile(req);
+    if (profile.companyId) {
+      res.status(400).json({ error: 'Esta conta já está vinculada a uma empresa.' });
+      return;
+    }
+    await createCompanyForUser(profile.id, parsed.data);
+    const updated = await resolveProfile(req);
+    res.status(201).json({ user: updated });
+  } catch (err) {
+    console.error('POST /api/company/register error:', err);
+    res.status(500).json({ error: 'Erro ao registar empresa.' });
+  }
+});
+
+app.post('/api/invites/:id/accept', requireAuth, async (req: AuthRequest, res: Response) => {
+  const inviteId = parseIdParam(String(req.params['id']));
+  if (!inviteId) {
+    res.status(400).json({ error: 'ID de convite inválido.' });
+    return;
+  }
+  try {
+    const profile = await resolveProfile(req);
+    if (profile.companyId) {
+      res.status(400).json({ error: 'Esta conta já pertence a uma empresa.' });
+      return;
+    }
+    const result = await acceptCompanyInvite(profile.id, profile.email, inviteId);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const updated = await resolveProfile(req);
+    res.json({ user: updated });
+  } catch (err) {
+    console.error('POST /api/invites/:id/accept error:', err);
+    res.status(500).json({ error: 'Erro ao aceitar convite.' });
   }
 });
 
@@ -155,8 +316,13 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const updated = await updateUserSettings(user.id, parsed.data);
+    const profile = await resolveProfile(req);
+    if (!profile.companyId) {
+      res.status(400).json({ error: 'Empresa não encontrada.' });
+      return;
+    }
+    await updateCompanySettings(profile.companyId, profile.id, parsed.data);
+    const updated = await resolveProfile(req);
     res.json({ user: updated });
   } catch (err) {
     console.error('PATCH /api/me error:', err);
@@ -164,12 +330,213 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+app.get('/api/subscription/payments', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const profile = await resolveProfile(req);
+    if (!profile.companyId) {
+      res.json({ payments: [] });
+      return;
+    }
+    const payments = await listCompanyPayments(profile.companyId);
+    res.json({ payments });
+  } catch (err) {
+    console.error('GET /api/subscription/payments error:', err);
+    res.status(500).json({ error: 'Erro ao carregar histórico de pagamentos.' });
+  }
+});
+
+app.post('/api/subscription/payments', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = paymentSubmitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Preencha corretamente a referência e os dados do pagamento.' });
+    return;
+  }
+  try {
+    const profile = await resolveProfile(req);
+    if (!profile.companyId) {
+      res.status(400).json({ error: 'Crie ou associe-se a uma empresa primeiro.' });
+      return;
+    }
+    const result = await submitSubscriptionPayment(profile.companyId, profile.id, parsed.data);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const updated = await resolveProfile(req);
+    res.status(201).json({ payment: result.payment, user: updated });
+  } catch (err) {
+    console.error('POST /api/subscription/payments error:', err);
+    res.status(500).json({ error: 'Erro ao registar comprovativo de pagamento.' });
+  }
+});
+
+// ==================== COMPANY TEAM MANAGEMENT ====================
+
+app.get('/api/company/team', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  try {
+    const team = await listCompanyTeam(req.profile!.companyId!);
+    res.json(team);
+  } catch (err) {
+    console.error('GET /api/company/team error:', err);
+    res.status(500).json({ error: 'Erro ao carregar equipa.' });
+  }
+});
+
+app.post('/api/company/invites', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  const profile = req.profile!;
+  if (profile.role !== 'owner' && profile.role !== 'manager') {
+    res.status(403).json({ error: 'Apenas proprietários ou gestores podem convidar utilizadores.' });
+    return;
+  }
+  const parsed = inviteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Informe um e-mail válido para convite.' });
+    return;
+  }
+  try {
+    const planCode = profile.subscription!.planCode as PlanCode;
+    const result = await inviteCompanyMember(profile.companyId!, profile.id, planCode, parsed.data);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ invite: result });
+  } catch (err) {
+    console.error('POST /api/company/invites error:', err);
+    res.status(500).json({ error: 'Erro ao enviar convite.' });
+  }
+});
+
+app.delete('/api/company/invites/:id', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  const profile = req.profile!;
+  if (profile.role !== 'owner' && profile.role !== 'manager') {
+    res.status(403).json({ error: 'Sem permissão para revogar convites.' });
+    return;
+  }
+  const id = parseIdParam(String(req.params['id']));
+  if (!id) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  try {
+    const ok = await revokeCompanyInvite(profile.companyId!, id);
+    if (!ok) {
+      res.status(404).json({ error: 'Convite não encontrado.' });
+      return;
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error('DELETE /api/company/invites/:id error:', err);
+    res.status(500).json({ error: 'Erro ao revogar convite.' });
+  }
+});
+
+app.delete('/api/company/members/:id', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
+  const profile = req.profile!;
+  if (profile.role !== 'owner') {
+    res.status(403).json({ error: 'Apenas o proprietário pode remover utilizadores.' });
+    return;
+  }
+  const id = parseIdParam(String(req.params['id']));
+  if (!id) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  try {
+    const result = await removeCompanyMember(profile.companyId!, id, profile.id);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error('DELETE /api/company/members/:id error:', err);
+    res.status(500).json({ error: 'Erro ao remover utilizador.' });
+  }
+});
+
+// ==================== BACKUP (PRO PLAN) ====================
+
+app.get('/api/backup', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
+  try {
+    const backup = await generateCompanyBackup(req.profile!.companyId!);
+    res.json(backup);
+  } catch (err) {
+    console.error('GET /api/backup error:', err);
+    res.status(500).json({ error: 'Erro ao gerar backup completo.' });
+  }
+});
+
+// ==================== PLATFORM ADMIN (PAYMENT CONFIRMATION) ====================
+
+app.get('/api/admin/overview', requireAuth, requirePlatformAdmin, async (_req: ContextRequest, res: Response) => {
+  try {
+    const overview = await getAdminOverview();
+    res.json(overview);
+  } catch (err) {
+    console.error('GET /api/admin/overview error:', err);
+    res.status(500).json({ error: 'Erro ao carregar painel administrativo.' });
+  }
+});
+
+app.post('/api/admin/payments/:id/review', requireAuth, requirePlatformAdmin, async (req: ContextRequest, res: Response) => {
+  const id = parseIdParam(String(req.params['id']));
+  if (!id) {
+    res.status(400).json({ error: 'ID de pagamento inválido.' });
+    return;
+  }
+  const parsed = adminReviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Ação de revisão inválida.' });
+    return;
+  }
+  try {
+    const result = await adminReviewSubscriptionPayment(
+      req.profile!.id,
+      id,
+      parsed.data.action,
+      parsed.data.rejectionReason,
+    );
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ payment: result });
+  } catch (err) {
+    console.error('POST /api/admin/payments/:id/review error:', err);
+    res.status(500).json({ error: 'Erro ao atualizar pagamento.' });
+  }
+});
+
+app.post('/api/admin/companies/:id/subscription', requireAuth, requirePlatformAdmin, async (req: ContextRequest, res: Response) => {
+  const id = parseIdParam(String(req.params['id']));
+  if (!id) {
+    res.status(400).json({ error: 'ID de empresa inválido.' });
+    return;
+  }
+  const action = req.body?.action === 'suspender' ? 'suspender' : req.body?.action === 'reativar' ? 'reativar' : null;
+  if (!action) {
+    res.status(400).json({ error: 'Ação inválida.' });
+    return;
+  }
+  try {
+    const result = await adminToggleCompanySuspension(id, action);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/admin/companies/:id/subscription error:', err);
+    res.status(500).json({ error: 'Erro ao atualizar assinatura.' });
+  }
+});
+
 // ==================== DASHBOARD & REPORTS ====================
 
-app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/dashboard', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const summary = await getDashboardSummary(user.id);
+    const summary = await getDashboardSummary(req.profile!.companyId!);
     res.json(summary);
   } catch (err) {
     console.error('/api/dashboard error:', err);
@@ -177,12 +544,11 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-app.get('/api/reports', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/reports', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
     const daysRaw = Number(req.query['days'] ?? 30);
     const periodDays = [7, 30, 90, 365].includes(daysRaw) ? daysRaw : 30;
-    const report = await getReportData(user.id, periodDays);
+    const report = await getReportData(req.profile!.companyId!, periodDays);
     res.json(report);
   } catch (err) {
     console.error('/api/reports error:', err);
@@ -190,10 +556,9 @@ app.get('/api/reports', requireAuth, async (req: AuthRequest, res: Response) => 
   }
 });
 
-app.post('/api/seed', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/seed', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const result = await seedSampleDataForUser(user.id);
+    const result = await seedSampleDataForCompany(req.profile!.companyId!, req.profile!.id);
     res.json(result);
   } catch (err) {
     console.error('/api/seed error:', err);
@@ -203,10 +568,9 @@ app.post('/api/seed', requireAuth, async (req: AuthRequest, res: Response) => {
 
 // ==================== PRODUCTS & STOCK ====================
 
-app.get('/api/products', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/products', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const items = await listProducts(user.id);
+    const items = await listProducts(req.profile!.companyId!);
     res.json({ products: items });
   } catch (err) {
     console.error('GET /api/products error:', err);
@@ -214,23 +578,32 @@ app.get('/api/products', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
-app.post('/api/products', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/products', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const parsed = productCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Verifique os campos do produto antes de salvar.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const created = await createProduct(user.id, parsed.data);
-    res.status(201).json({ product: created });
+    const profile = req.profile!;
+    const result = await createProduct(
+      profile.companyId!,
+      profile.id,
+      profile.subscription!.planCode,
+      parsed.data,
+    );
+    if ('error' in result) {
+      res.status(403).json({ error: result.error, code: 'PLAN_UPGRADE_REQUIRED' });
+      return;
+    }
+    res.status(201).json({ product: result });
   } catch (err) {
     console.error('POST /api/products error:', err);
     res.status(500).json({ error: 'Erro ao cadastrar produto.' });
   }
 });
 
-app.patch('/api/products/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.patch('/api/products/:id', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
@@ -242,8 +615,7 @@ app.patch('/api/products/:id', requireAuth, async (req: AuthRequest, res: Respon
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const updated = await updateProduct(user.id, id, parsed.data);
+    const updated = await updateProduct(req.profile!.companyId!, id, parsed.data);
     if (!updated) {
       res.status(404).json({ error: 'Produto não encontrado.' });
       return;
@@ -255,15 +627,14 @@ app.patch('/api/products/:id', requireAuth, async (req: AuthRequest, res: Respon
   }
 });
 
-app.delete('/api/products/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.delete('/api/products/:id', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const ok = await deleteProduct(user.id, id);
+    const ok = await deleteProduct(req.profile!.companyId!, id);
     if (!ok) {
       res.status(404).json({ error: 'Produto não encontrado.' });
       return;
@@ -275,7 +646,7 @@ app.delete('/api/products/:id', requireAuth, async (req: AuthRequest, res: Respo
   }
 });
 
-app.post('/api/products/:id/stock', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/products/:id/stock', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
@@ -287,8 +658,12 @@ app.post('/api/products/:id/stock', requireAuth, async (req: AuthRequest, res: R
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const result = await adjustProductStock(user.id, id, parsed.data);
+    const result = await adjustProductStock(
+      req.profile!.companyId!,
+      req.profile!.id,
+      id,
+      parsed.data,
+    );
     if ('error' in result) {
       res.status(400).json({ error: result.error });
       return;
@@ -300,10 +675,9 @@ app.post('/api/products/:id/stock', requireAuth, async (req: AuthRequest, res: R
   }
 });
 
-app.get('/api/stock-movements', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/stock-movements', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const movements = await listStockMovements(user.id);
+    const movements = await listStockMovements(req.profile!.companyId!);
     res.json({ movements });
   } catch (err) {
     console.error('GET /api/stock-movements error:', err);
@@ -313,10 +687,9 @@ app.get('/api/stock-movements', requireAuth, async (req: AuthRequest, res: Respo
 
 // ==================== CUSTOMERS ====================
 
-app.get('/api/customers', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/customers', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const items = await listCustomers(user.id);
+    const items = await listCustomers(req.profile!.companyId!);
     res.json({ customers: items });
   } catch (err) {
     console.error('GET /api/customers error:', err);
@@ -324,15 +697,14 @@ app.get('/api/customers', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-app.post('/api/customers', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/customers', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const parsed = customerSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Verifique os dados do cliente.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const created = await createCustomer(user.id, parsed.data);
+    const created = await createCustomer(req.profile!.companyId!, req.profile!.id, parsed.data);
     res.status(201).json({ customer: created });
   } catch (err) {
     console.error('POST /api/customers error:', err);
@@ -340,15 +712,14 @@ app.post('/api/customers', requireAuth, async (req: AuthRequest, res: Response) 
   }
 });
 
-app.delete('/api/customers/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.delete('/api/customers/:id', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de cliente inválido.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const ok = await deleteCustomer(user.id, id);
+    const ok = await deleteCustomer(req.profile!.companyId!, id);
     if (!ok) {
       res.status(404).json({ error: 'Cliente não encontrado.' });
       return;
@@ -362,10 +733,9 @@ app.delete('/api/customers/:id', requireAuth, async (req: AuthRequest, res: Resp
 
 // ==================== SALES ====================
 
-app.get('/api/sales', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/sales', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const items = await listSales(user.id);
+    const items = await listSales(req.profile!.companyId!);
     res.json({ sales: items });
   } catch (err) {
     console.error('GET /api/sales error:', err);
@@ -373,15 +743,14 @@ app.get('/api/sales', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
-app.post('/api/sales', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/sales', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const parsed = saleCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Verifique os itens e pagamento da venda.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const result = await createSale(user.id, parsed.data);
+    const result = await createSale(req.profile!.companyId!, req.profile!.id, parsed.data);
     if ('error' in result) {
       res.status(400).json({ error: result.error });
       return;
@@ -393,15 +762,14 @@ app.post('/api/sales', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
-app.post('/api/sales/:id/cancel', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/sales/:id/cancel', requireAuth, requireActiveSubscription, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de venda inválido.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const result = await cancelSale(user.id, id);
+    const result = await cancelSale(req.profile!.companyId!, req.profile!.id, id);
     if ('error' in result) {
       res.status(400).json({ error: result.error });
       return;
@@ -413,12 +781,11 @@ app.post('/api/sales/:id/cancel', requireAuth, async (req: AuthRequest, res: Res
   }
 });
 
-// ==================== FINANCIAL ENTRIES ====================
+// ==================== FINANCIAL ENTRIES (PRO PLAN) ====================
 
-app.get('/api/financial', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/financial', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
   try {
-    const user = await resolveUser(req);
-    const entries = await listFinancialEntries(user.id);
+    const entries = await listFinancialEntries(req.profile!.companyId!);
     res.json({ entries });
   } catch (err) {
     console.error('GET /api/financial error:', err);
@@ -426,15 +793,14 @@ app.get('/api/financial', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-app.post('/api/financial', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/financial', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
   const parsed = financialEntrySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Verifique os dados do lançamento financeiro.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const created = await createFinancialEntry(user.id, parsed.data);
+    const created = await createFinancialEntry(req.profile!.companyId!, req.profile!.id, parsed.data);
     res.status(201).json({ entry: created });
   } catch (err) {
     console.error('POST /api/financial error:', err);
@@ -442,7 +808,7 @@ app.post('/api/financial', requireAuth, async (req: AuthRequest, res: Response) 
   }
 });
 
-app.patch('/api/financial/:id/status', requireAuth, async (req: AuthRequest, res: Response) => {
+app.patch('/api/financial/:id/status', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de lançamento inválido.' });
@@ -454,8 +820,7 @@ app.patch('/api/financial/:id/status', requireAuth, async (req: AuthRequest, res
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const updated = await toggleFinancialEntryStatus(user.id, id, parsed.data.status);
+    const updated = await toggleFinancialEntryStatus(req.profile!.companyId!, id, parsed.data.status);
     if (!updated) {
       res.status(404).json({ error: 'Lançamento não encontrado.' });
       return;
@@ -467,15 +832,14 @@ app.patch('/api/financial/:id/status', requireAuth, async (req: AuthRequest, res
   }
 });
 
-app.delete('/api/financial/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.delete('/api/financial/:id', requireAuth, requireActiveSubscription, requireProPlan, async (req: ContextRequest, res: Response) => {
   const id = parseIdParam(String(req.params['id']));
   if (!id) {
     res.status(400).json({ error: 'ID de lançamento inválido.' });
     return;
   }
   try {
-    const user = await resolveUser(req);
-    const result = await deleteFinancialEntry(user.id, id);
+    const result = await deleteFinancialEntry(req.profile!.companyId!, id);
     if (typeof result === 'object' && 'error' in result) {
       res.status(400).json({ error: result.error });
       return;

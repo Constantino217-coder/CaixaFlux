@@ -57,7 +57,7 @@ export function FinancialView({
   const [category, setCategory] = useState(EXPENSE_CATEGORIES[0]);
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState('pix');
+  const [paymentMethod, setPaymentMethod] = useState('multicaixa');
   const [status, setStatus] = useState<FinancialStatus>('pago');
   const [dueDate, setDueDate] = useState(todayIsoDate());
   const [saving, setSaving] = useState(false);
@@ -98,7 +98,7 @@ export function FinancialView({
     setCategory(initialType === 'despesa' ? EXPENSE_CATEGORIES[0] : REVENUE_CATEGORIES[1]);
     setDescription('');
     setAmount('');
-    setPaymentMethod('pix');
+    setPaymentMethod('multicaixa');
     setStatus('pago');
     setDueDate(todayIsoDate());
     setModalOpen(true);
@@ -485,11 +485,12 @@ export function FinancialView({
                 onChange={(e) => setPaymentMethod(e.target.value)}
                 className="w-full px-3 py-2 text-sm bg-white border border-[#D0D5DD] rounded-lg"
               >
-                <option value="pix">PIX</option>
+                <option value="multicaixa">Multicaixa / TPA</option>
                 <option value="transferencia">Transferência</option>
-                <option value="cartao_credito">Cartão de Crédito</option>
-                <option value="cartao_debito">Cartão de Débito</option>
                 <option value="dinheiro">Dinheiro</option>
+                <option value="cartao_debito">Cartão de Débito</option>
+                <option value="cartao_credito">Cartão de Crédito</option>
+                <option value="pix">PIX</option>
               </select>
             </div>
 

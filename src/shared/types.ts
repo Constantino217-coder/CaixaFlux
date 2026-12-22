@@ -1,6 +1,17 @@
-export type CurrencyCode = 'BRL' | 'EUR' | 'USD';
+export type CurrencyCode = 'AOA' | 'BRL' | 'EUR' | 'USD';
+
+export type PlanCode = 'basico' | 'profissional';
+
+export type CompanyRole = 'owner' | 'manager' | 'seller';
+
+export type SubscriptionStatus = 'pendente' | 'ativa' | 'expirada' | 'suspensa';
+
+export type SubscriptionPaymentMethod = 'multicaixa' | 'transferencia';
+
+export type SubscriptionPaymentStatus = 'pendente' | 'confirmado' | 'rejeitado';
 
 export type PaymentMethod =
+  | 'multicaixa'
   | 'pix'
   | 'cartao_credito'
   | 'cartao_debito'
@@ -15,6 +26,129 @@ export type FinancialType = 'receita' | 'despesa';
 
 export type FinancialStatus = 'pago' | 'pendente';
 
+export interface PlanDefinition {
+  code: PlanCode;
+  name: string;
+  tagline: string;
+  monthlyPriceAOA: number;
+  maxUsers: number;
+  maxProducts: number;
+  hasFinancialModule: boolean;
+  hasReportsModule: boolean;
+  hasBackupModule: boolean;
+  features: string[];
+}
+
+export const SUBSCRIPTION_PLANS: Record<PlanCode, PlanDefinition> = {
+  basico: {
+    code: 'basico',
+    name: 'Básico',
+    tagline: 'Para pequenos comércios e lojas em início de operação',
+    monthlyPriceAOA: 15000,
+    maxUsers: 3,
+    maxProducts: 100,
+    hasFinancialModule: false,
+    hasReportsModule: false,
+    hasBackupModule: false,
+    features: [
+      'Até 3 utilizadores na mesma empresa',
+      'Até 100 produtos cadastrados',
+      'Ponto de Venda (PDV) com venda sem cliente',
+      'Histórico de vendas com recibo imprimível',
+      'Controle de estoque e movimentações',
+      'Cadastro de clientes',
+    ],
+  },
+  profissional: {
+    code: 'profissional',
+    name: 'Profissional',
+    tagline: 'Para empresas que precisam de controle financeiro completo',
+    monthlyPriceAOA: 35000,
+    maxUsers: 50,
+    maxProducts: 10000,
+    hasFinancialModule: true,
+    hasReportsModule: true,
+    hasBackupModule: true,
+    features: [
+      'Até 50 utilizadores na mesma empresa',
+      'Produtos ilimitados no estoque',
+      'Tudo incluído no plano Básico',
+      'Módulo Financeiro (contas a pagar e receber)',
+      'Relatórios gerenciais, DRE e gráficos por período',
+      'Exportação CSV e Backup completo em JSON',
+    ],
+  },
+};
+
+export const MANUAL_PAYMENT_INSTRUCTIONS = {
+  bankName: 'Banco BFA / BAI (Angola)',
+  accountHolder: 'CaixaFlux Gestão Comercial, Lda',
+  iban: 'AO06 0006 0000 0000 0000 0000 0',
+  multicaixaExpress: '900 000 000',
+  entityCode: '00123 (exemplo — substitua pelos seus dados)',
+};
+
+export interface CompanyInfo {
+  id: number;
+  name: string;
+  nif: string | null;
+  phone: string | null;
+  email: string | null;
+  currency: CurrencyCode;
+  createdAt: string;
+}
+
+export interface SubscriptionInfo {
+  id: number;
+  companyId: number;
+  planCode: PlanCode;
+  status: SubscriptionStatus;
+  priceAmount: number;
+  currency: CurrencyCode;
+  billingCycle: string;
+  startedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  isCurrentlyActive: boolean;
+  daysRemaining: number | null;
+}
+
+export interface SubscriptionPayment {
+  id: number;
+  companyId: number;
+  companyName?: string;
+  subscriptionId: number;
+  planCode: PlanCode;
+  amount: number;
+  currency: CurrencyCode;
+  paymentMethod: SubscriptionPaymentMethod;
+  referenceCode: string;
+  payerName: string;
+  notes: string | null;
+  status: SubscriptionPaymentStatus;
+  reviewedAt: string | null;
+  rejectionReason: string | null;
+  createdAt: string;
+}
+
+export interface CompanyMember {
+  id: number;
+  email: string;
+  displayName: string | null;
+  role: CompanyRole;
+  createdAt: string;
+}
+
+export interface CompanyInvite {
+  id: number;
+  companyId: number;
+  companyName?: string;
+  email: string;
+  role: 'manager' | 'seller';
+  status: 'pendente' | 'aceite' | 'revogado';
+  createdAt: string;
+}
+
 export interface UserProfile {
   id: number;
   uid: string;
@@ -22,6 +156,30 @@ export interface UserProfile {
   displayName: string | null;
   businessName: string;
   currency: CurrencyCode;
+  companyId: number | null;
+  role: CompanyRole;
+  isPlatformAdmin: boolean;
+  company: CompanyInfo | null;
+  subscription: SubscriptionInfo | null;
+  pendingPayment: SubscriptionPayment | null;
+  pendingInvitesForUser: CompanyInvite[];
+}
+
+export interface AdminOverview {
+  companies: Array<{
+    id: number;
+    name: string;
+    nif: string | null;
+    email: string | null;
+    currency: CurrencyCode;
+    membersCount: number;
+    subscription: SubscriptionInfo | null;
+    createdAt: string;
+  }>;
+  payments: SubscriptionPayment[];
+  pendingCount: number;
+  activeCompaniesCount: number;
+  confirmedRevenueAOA: number;
 }
 
 export interface Product {
@@ -178,14 +336,16 @@ export interface ReportData {
 }
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
-  pix: 'PIX / Transferência Instantânea',
+  multicaixa: 'Multicaixa / TPA',
+  pix: 'PIX / Instantâneo',
   cartao_credito: 'Cartão de Crédito',
   cartao_debito: 'Cartão de Débito',
-  dinheiro: 'Dinheiro',
+  dinheiro: 'Dinheiro / Numerário',
   transferencia: 'Transferência Bancária',
 };
 
 export const PAYMENT_METHOD_SHORT: Record<PaymentMethod, string> = {
+  multicaixa: 'Multicaixa',
   pix: 'PIX',
   cartao_credito: 'Crédito',
   cartao_debito: 'Débito',
@@ -199,6 +359,12 @@ export const MOVEMENT_TYPE_LABELS: Record<MovementType, string> = {
   ajuste: 'Ajuste',
   venda: 'Venda',
   estorno: 'Estorno',
+};
+
+export const ROLE_LABELS: Record<CompanyRole, string> = {
+  owner: 'Proprietário',
+  manager: 'Gestor',
+  seller: 'Vendedor',
 };
 
 export const PRODUCT_CATEGORIES = [
@@ -215,13 +381,13 @@ export const PRODUCT_CATEGORIES = [
 
 export const EXPENSE_CATEGORIES = [
   'Fornecedores',
-  'Aluguel',
+  'Aluguel / Renda',
   'Salários',
   'Impostos',
   'Marketing',
   'Energia / Água',
   'Internet / Software',
-  'Logística / Frete',
+  'Logística / Transporte',
   'Manutenção',
   'Outros',
 ];
@@ -233,14 +399,29 @@ export const REVENUE_CATEGORIES = [
   'Outras Receitas',
 ];
 
-export function formatMoney(value: number, currency: CurrencyCode = 'BRL'): string {
+export const CURRENCY_OPTIONS: Array<{ code: CurrencyCode; label: string }> = [
+  { code: 'AOA', label: 'AOA (Kz)' },
+  { code: 'BRL', label: 'BRL (R$)' },
+  { code: 'EUR', label: 'EUR (€)' },
+  { code: 'USD', label: 'USD ($)' },
+];
+
+export function formatMoney(value: number, currency: CurrencyCode = 'AOA'): string {
+  const amount = Number.isFinite(value) ? value : 0;
+  if (currency === 'AOA') {
+    const formatted = new Intl.NumberFormat('pt-AO', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+    return `${formatted} Kz`;
+  }
   const locale = currency === 'EUR' ? 'pt-PT' : currency === 'USD' ? 'en-US' : 'pt-BR';
   return new Intl.NumberFormat(locale, {
     style: 'currency',
     currency,
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  }).format(Number.isFinite(value) ? value : 0);
+  }).format(amount);
 }
 
 export function formatDateShort(dateStr: string): string {
@@ -288,6 +469,20 @@ export function exportToCsv(filename: string, headers: string[], rows: Array<Arr
     '\uFEFF' +
     [headers.map(escape).join(';'), ...rows.map((r) => r.map(escape).join(';'))].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export function downloadJsonFile(filename: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], {
+    type: 'application/json;charset=utf-8;',
+  });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;

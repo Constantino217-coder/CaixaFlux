@@ -55,7 +55,7 @@ export function PosView({
   const [selectedCategory, setSelectedCategory] = useState('Todas');
   const [cart, setCart] = useState<CartLine[]>([]);
   const [customerId, setCustomerId] = useState<string>('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('multicaixa');
   const [discountInput, setDiscountInput] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -533,11 +533,12 @@ export function PosView({
                 onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                 className="w-full px-3 py-2 text-sm bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#0F172A]"
               >
-                <option value="pix">PIX</option>
-                <option value="cartao_credito">Cartão de Crédito</option>
-                <option value="cartao_debito">Cartão de Débito</option>
-                <option value="dinheiro">Dinheiro</option>
+                <option value="multicaixa">Multicaixa / TPA</option>
+                <option value="dinheiro">Dinheiro / Numerário</option>
                 <option value="transferencia">Transferência</option>
+                <option value="cartao_debito">Cartão de Débito</option>
+                <option value="cartao_credito">Cartão de Crédito</option>
+                <option value="pix">PIX</option>
               </select>
             </div>
             <div>

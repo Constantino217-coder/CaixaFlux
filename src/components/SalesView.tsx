@@ -157,11 +157,12 @@ export function SalesView({
             className="px-3 py-2 text-xs font-medium bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#0F172A]"
           >
             <option value="todos">Todos os pagamentos</option>
-            <option value="pix">PIX</option>
-            <option value="cartao_credito">Cartão de Crédito</option>
-            <option value="cartao_debito">Cartão de Débito</option>
+            <option value="multicaixa">Multicaixa / TPA</option>
             <option value="dinheiro">Dinheiro</option>
             <option value="transferencia">Transferência</option>
+            <option value="cartao_debito">Cartão de Débito</option>
+            <option value="cartao_credito">Cartão de Crédito</option>
+            <option value="pix">PIX</option>
           </select>
         </div>
 
