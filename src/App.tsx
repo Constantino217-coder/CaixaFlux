@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertCircle,
   BarChart3,
   Box,
   Calculator,
@@ -11,6 +12,7 @@ import {
   Menu,
   Plus,
   ReceiptText,
+  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   Users,
@@ -785,6 +787,50 @@ export default function App() {
 
   if (!firebaseUser) {
     return <LoginView />;
+  }
+
+  if (!profile) {
+    if (!globalError) {
+      return (
+        <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center">
+          <div className="text-sm text-slate-500">Carregando CaixaFlux...</div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center px-6">
+        <div className="w-full max-w-md bg-white border border-[#E4E7EC] rounded-xl p-8 text-center">
+          <div className="mx-auto w-11 h-11 rounded-full bg-red-50 flex items-center justify-center">
+            <AlertCircle className="w-5 h-5 text-red-600" strokeWidth={1.75} />
+          </div>
+          <h1 className="mt-4 font-display text-lg font-semibold text-[#0F172A]">
+            Não foi possível carregar sua conta
+          </h1>
+          <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+            {globalError}
+          </p>
+          <div className="mt-6 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => void loadProfileAndPayments()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] rounded-lg transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" strokeWidth={1.75} />
+              <span>Tentar novamente</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void logOut()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 border border-[#E4E7EC] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" strokeWidth={1.75} />
+              <span>Sair</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   // Platform Admin overlay accessible even before their own company is active
